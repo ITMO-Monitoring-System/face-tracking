@@ -246,10 +246,31 @@ async def _stop_archive_after_failed_start(lecture_id: str) -> None:
 
 @app.post("/api/lectures/{lecture_id}/start")
 async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None) -> dict:
+    try:
+        numeric_id = int(lecture_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Некорректный ID лекции")
+    if not lecture_id.isascii() or not lecture_id.isdecimal() or not 0 < numeric_id <= 2**63 - 1:
+        raise HTTPException(status_code=400, detail="Некорректный ID лекции")
+
+    client: httpx.AsyncClient = app.state.http_client
+    if settings.lecture_backend_url:
+        url = f"{settings.lecture_backend_url.rstrip('/')}/api/service/lecture/{numeric_id}/exists"
+        try:
+            check = await client.get(url, timeout=5)
+            if check.status_code == 404 and check.json().get("error") == "lecture_not_found":
+                raise HTTPException(status_code=404, detail="Лекция с таким ID не найдена")
+            if check.status_code != 204:
+                raise HTTPException(status_code=503, detail="Не удалось проверить ID лекции в backend")
+        except (httpx.RequestError, ValueError, AttributeError) as error:
+            raise HTTPException(status_code=503, detail="Не удалось проверить ID лекции в backend") from error
+
     req = req or LectureStartRequest()
     try:
         archive = await control_lecture_archive(settings.lecture_logging_socket, "start", lecture_id)
     except Exception as e:
+        if str(e) == "deployment_in_progress":
+            raise HTTPException(status_code=503, detail="Сервисы обновляются. Повторите запуск позже.") from e
         event("lecture_archive_start_failed", lecture_id, error_type=type(e).__name__)
         raise HTTPException(status_code=503, detail="lecture_archive_start_failed") from e
     # Новая лекция — сбросить треки с предыдущей (на тот же процесс).
@@ -286,7 +307,6 @@ async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None)
         camera_warning = f"camera_not_ready: {type(e).__name__}"
 
     try:
-        client: httpx.AsyncClient = app.state.http_client
         in_amqp_url = settings.connect_service_in_amqp_url
         parsed = urlparse(in_amqp_url)
         in_host = parsed.hostname
@@ -300,13 +320,8 @@ async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None)
                 ),
             )
 
-        try:
-            lecture_id_for_connect = int(lecture_id)
-        except ValueError:
-            raise HTTPException(status_code=400, detail="lecture_id_must_be_integer")
-
         payload = {
-            "lecture_id": lecture_id_for_connect,
+            "lecture_id": numeric_id,
             "in_amqp_url": in_amqp_url,
             "in_queue": binding.queue_name,
             "threshold": settings.connect_service_threshold,
@@ -493,6 +508,16 @@ async def ws_stream(ws: WebSocket) -> None:
 
     stream_id = uuid.uuid4().hex[:12]
     event("camera_stream_opened", lecture_id, stream_id=stream_id)
+
+    async def send(payload: dict) -> None:
+        try:
+            await ws.send_text(json.dumps(payload))
+        except RuntimeError as error:
+            # Older ASGI servers report a send racing with close as RuntimeError.
+            if str(error).startswith("Unexpected ASGI message 'websocket.send', after sending 'websocket.close'"):
+                raise WebSocketDisconnect(code=1006) from error
+            raise
+
     stats = {"frames_received": 0, "bytes_received": 0, "frames_processed": 0,
              "frames_dropped": 0, "detect_passes": 0, "faces_detected": 0,
              "frames_without_face": 0}
@@ -640,12 +665,12 @@ async def ws_stream(ws: WebSocket) -> None:
                 ]
                 for f in faces
             ]
-            await ws.send_text(json.dumps({
+            await send({
                 "type": "faces",
                 "ts": ts,
                 "faces": faces_payload,
                 "frame_wh": [w_frame, h_frame],
-            }))
+            })
 
             # Auto-publish face crops to RabbitMQ
             if settings.auto_publish_interval > 0:
@@ -661,11 +686,12 @@ async def ws_stream(ws: WebSocket) -> None:
                 if should_publish:
                     try:
                         result = await _publish_faces_from_frame(frame, ts, faces=faces, sequence=sequence)
-                        await ws.send_text(json.dumps({"type": "auto_publish", "data": result}))
-                        last_auto_publish = current_time
-                        last_face_count = len(faces)
                     except Exception as e:
                         event("auto_publish_failed", lecture_id, error_type=type(e).__name__)
+                    else:
+                        await send({"type": "auto_publish", "data": result})
+                        last_auto_publish = current_time
+                        last_face_count = len(faces)
 
             await asyncio.sleep(0.03)  # ~30fps cap for processing
 
@@ -703,33 +729,37 @@ async def ws_stream(ws: WebSocket) -> None:
                         ts = browser_frame_ts
                         sequence = frame_sequence
                     if frame is None:
-                        await ws.send_text(json.dumps({"type": "error", "error": "no_frame_yet", "lecture_id": lecture_id}))
+                        await send({"type": "error", "error": "no_frame_yet", "lecture_id": lecture_id})
                         continue
                     try:
                         result = await _publish_faces_from_frame(frame, ts, sequence=sequence)
-                        await ws.send_text(json.dumps({"type": "recognize_result", "data": result}))
                     except Exception as e:
                         event("manual_publish_failed", lecture_id, error_type=type(e).__name__)
-                        await ws.send_text(json.dumps({"type": "error", "error": "publish_failed", "lecture_id": lecture_id}))
+                        await send({"type": "error", "error": "publish_failed", "lecture_id": lecture_id})
+                    else:
+                        await send({"type": "recognize_result", "data": result})
                 continue
 
             # WebSocket disconnect
             if ws_type == "websocket.disconnect":
                 break
 
-    task_p = asyncio.create_task(processor())
-    task_r = asyncio.create_task(receiver())
+    tasks = (asyncio.create_task(processor()), asyncio.create_task(receiver()))
     try:
-        await asyncio.gather(task_p, task_r)
-    except WebSocketDisconnect:
-        pass
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            try:
+                task.result()
+            except WebSocketDisconnect:
+                pass
     finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         event("camera_frame_counts", lecture_id, stream_id=stream_id,
               frame_wh=[browser_frame.shape[1], browser_frame.shape[0]] if browser_frame is not None else None,
               **stats)
         event("camera_stream_closed", lecture_id, stream_id=stream_id)
-        task_p.cancel()
-        task_r.cancel()
 
 
 def run() -> None:

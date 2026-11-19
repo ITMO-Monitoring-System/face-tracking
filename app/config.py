@@ -114,6 +114,7 @@ class Settings:
 
     lecture_start_ready_timeout_seconds: float = float(os.getenv("LECTURE_START_READY_TIMEOUT_SECONDS", "15.0"))
     lecture_logging_socket: str | None = os.getenv("LECTURE_LOGGING_SOCKET")
+    lecture_backend_url: str | None = os.getenv("LECTURE_BACKEND_URL")
 
 
 settings = Settings()
