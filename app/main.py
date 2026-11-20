@@ -4,6 +4,7 @@ import asyncio
 import json
 import time
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlparse
 
@@ -93,6 +94,7 @@ class LectureStartRequest(BaseModel):
 
 
 class LectureEndRequest(BaseModel):
+    run_id: str | None = None
     if_unused: bool = False
     if_empty: bool = False
 
@@ -244,6 +246,25 @@ async def _stop_archive_after_failed_start(lecture_id: str) -> None:
         event("lecture_archive_rollback_failed", lecture_id, error_type=type(error).__name__)
 
 
+_lecture_operations: dict[str, tuple[asyncio.Lock, int]] = {}
+
+
+@asynccontextmanager
+async def _lecture_operation(lecture_id: str):
+    # Serialize start/stop for one lecture while allowing other lectures to run.
+    lock, users = _lecture_operations.get(lecture_id, (asyncio.Lock(), 0))
+    _lecture_operations[lecture_id] = (lock, users + 1)
+    try:
+        async with lock:
+            yield
+    finally:
+        _, users = _lecture_operations[lecture_id]
+        if users == 1:
+            del _lecture_operations[lecture_id]
+        else:
+            _lecture_operations[lecture_id] = (lock, users - 1)
+
+
 @app.post("/api/lectures/{lecture_id}/start")
 async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None) -> dict:
     try:
@@ -253,6 +274,12 @@ async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None)
     if not lecture_id.isascii() or not lecture_id.isdecimal() or not 0 < numeric_id <= 2**63 - 1:
         raise HTTPException(status_code=400, detail="Некорректный ID лекции")
 
+    lecture_id = str(numeric_id)
+    async with _lecture_operation(lecture_id):
+        return await _start_lecture(lecture_id, numeric_id, req or LectureStartRequest())
+
+
+async def _start_lecture(lecture_id: str, numeric_id: int, req: LectureStartRequest) -> dict:
     client: httpx.AsyncClient = app.state.http_client
     if settings.lecture_backend_url:
         url = f"{settings.lecture_backend_url.rstrip('/')}/api/service/lecture/{numeric_id}/exists"
@@ -265,7 +292,6 @@ async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None)
         except (httpx.RequestError, ValueError, AttributeError) as error:
             raise HTTPException(status_code=503, detail="Не удалось проверить ID лекции в backend") from error
 
-    req = req or LectureStartRequest()
     try:
         archive = await control_lecture_archive(settings.lecture_logging_socket, "start", lecture_id)
     except Exception as e:
@@ -273,8 +299,8 @@ async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None)
             raise HTTPException(status_code=503, detail="Сервисы обновляются. Повторите запуск позже.") from e
         event("lecture_archive_start_failed", lecture_id, error_type=type(e).__name__)
         raise HTTPException(status_code=503, detail="lecture_archive_start_failed") from e
-    # Новая лекция — сбросить треки с предыдущей (на тот же процесс).
-    tracker.reset()
+    if publisher.lecture_binding(lecture_id) is None:
+        tracker.reset()
     try:
         binding = await publisher.start_lecture(
             lecture_id,
@@ -301,6 +327,7 @@ async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None)
                 "camera_source": "server",
                 "lecture_id": lecture_id,
             },
+            run_id=binding.run_id,
         )
         probe_sent = True
     except Exception as e:
@@ -322,6 +349,7 @@ async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None)
 
         payload = {
             "lecture_id": numeric_id,
+            "run_id": binding.run_id,
             "in_amqp_url": in_amqp_url,
             "in_queue": binding.queue_name,
             "threshold": settings.connect_service_threshold,
@@ -336,12 +364,14 @@ async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None)
                     f"connect_service_error: HTTP {resp.status_code}"
                 ),
             )
+        if resp.json().get("run_id") != binding.run_id:
+            raise HTTPException(status_code=502, detail="Распознаватель не подтвердил идентификатор запуска")
     except HTTPException:
-        await publisher.end_lecture(lecture_id)
+        await publisher.end_lecture(lecture_id, run_id=binding.run_id)
         await _stop_archive_after_failed_start(lecture_id)
         raise
     except Exception as e:
-        await publisher.end_lecture(lecture_id)
+        await publisher.end_lecture(lecture_id, run_id=binding.run_id)
         await _stop_archive_after_failed_start(lecture_id)
         raise HTTPException(
             status_code=502,
@@ -350,11 +380,12 @@ async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None)
             ),
         )
 
-    event("lecture_started", lecture_id, probe_sent=probe_sent,
+    event("lecture_started", lecture_id, probe_sent=probe_sent, run_id=binding.run_id,
           archive_session_id=archive["session_id"] if archive else None)
     return {
         "ok": True,
         "lecture_id": lecture_id,
+        "run_id": binding.run_id,
         "queue": binding.queue_name,
         "routing_key": binding.routing_key,
         "notified_external_service": True,
@@ -368,9 +399,17 @@ async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None)
 
 @app.post("/api/lectures/{lecture_id}/end")
 async def end_lecture(lecture_id: str, req: LectureEndRequest | None = None) -> dict:
-    req = req or LectureEndRequest()
+    async with _lecture_operation(lecture_id):
+        return await _end_lecture(lecture_id, req or LectureEndRequest())
+
+
+async def _end_lecture(lecture_id: str, req: LectureEndRequest) -> dict:
     try:
-        deleted = await publisher.end_lecture(lecture_id, if_unused=req.if_unused, if_empty=req.if_empty)
+        deleted = await publisher.end_lecture(
+            lecture_id, if_unused=req.if_unused, if_empty=req.if_empty, run_id=req.run_id,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail="Запуск лекции уже изменился") from e
     except Exception as e:
         event("lecture_stop_failed", lecture_id, error_type=type(e).__name__)
         try:
@@ -501,7 +540,9 @@ async def ws_stream(ws: WebSocket) -> None:
         await ws.close(code=1008)
         return
 
-    if not publisher.is_lecture_active(lecture_id):
+    binding = publisher.lecture_binding(lecture_id)
+    requested_run = ws.query_params.get("run_id")
+    if binding is None or (requested_run is not None and binding.run_id != requested_run):
         await ws.send_text(json.dumps({"type": "error", "error": "lecture_not_started", "lecture_id": lecture_id}))
         await ws.close(code=1008)
         return
@@ -577,7 +618,7 @@ async def ws_stream(ws: WebSocket) -> None:
                 "faces": len(faces),
                 "frame_wh": [w, h],
             }
-            await publisher.publish_face_jpeg(lecture_id, jpeg, metadata=metadata)
+            await publisher.publish_face_jpeg(lecture_id, jpeg, metadata=metadata, run_id=binding.run_id)
             return {"published": 1, "faces": len(faces), "ts": ts, "lecture_id": lecture_id, "mode": "frame"}
 
         crops = detector.crop_faces(
@@ -611,7 +652,7 @@ async def ws_stream(ws: WebSocket) -> None:
             }
             if track_ids_published:
                 metadata["track_id"] = track_ids_published[idx]
-            await publisher.publish_face_jpeg(lecture_id, jpeg, metadata=metadata)
+            await publisher.publish_face_jpeg(lecture_id, jpeg, metadata=metadata, run_id=binding.run_id)
             published += 1
         if track_ids_published:
             tracker.mark_published(track_ids_published, ts=ts)

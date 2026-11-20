@@ -19,6 +19,7 @@ _BINARY_AMQP = os.getenv("BINARY_AMQP", "1") == "1"
 @dataclass(frozen=True)
 class LectureBinding:
     lecture_id: str
+    run_id: str
     queue_name: str
     routing_key: str
     queue: aio_pika.Queue
@@ -72,6 +73,9 @@ class FacePublisher:
     def is_lecture_active(self, lecture_id: str) -> bool:
         return lecture_id in self._bindings
 
+    def lecture_binding(self, lecture_id: str) -> LectureBinding | None:
+        return self._bindings.get(lecture_id)
+
     def _queue_name(self, lecture_id: str) -> str:
         return self._lecture_queue_template.format(lecture_id=lecture_id)
 
@@ -95,10 +99,12 @@ class FacePublisher:
             if existing:
                 return existing
 
-            queue_name = self._queue_name(lecture_id)
-            routing_key = self._routing_key(lecture_id)
+            run_id = str(uuid.uuid4())
+            queue_name = f"{self._queue_name(lecture_id)}.{run_id}"
+            routing_key = f"{self._routing_key(lecture_id)}.{run_id}"
 
-            arguments: dict[str, Any] = {}
+            # Retire orphaned queues after a process restart. Active consumers prevent expiration.
+            arguments: dict[str, Any] = {"x-expires": 24 * 60 * 60 * 1000}
             if expires_ms is not None:
                 arguments["x-expires"] = int(expires_ms)
             if message_ttl_ms is not None:
@@ -114,6 +120,7 @@ class FacePublisher:
 
             binding = LectureBinding(
                 lecture_id=lecture_id,
+                run_id=run_id,
                 queue_name=queue_name,
                 routing_key=routing_key,
                 queue=queue,
@@ -122,12 +129,14 @@ class FacePublisher:
             event("tracking_queue_started", lecture_id)
             return binding
 
-    async def end_lecture(self, lecture_id: str, *, if_unused: bool = False, if_empty: bool = False) -> bool:
+    async def end_lecture(self, lecture_id: str, *, if_unused: bool = False, if_empty: bool = False, run_id: str | None = None) -> bool:
         async with self._lock:
-            binding = self._bindings.pop(lecture_id, None)
-
-        if not binding:
-            return False
+            binding = self._bindings.get(lecture_id)
+            if binding is None:
+                return False
+            if run_id is not None and binding.run_id != run_id:
+                raise ValueError("lecture_run_changed")
+            del self._bindings[lecture_id]
 
         deleted_ok = True
 
@@ -145,13 +154,15 @@ class FacePublisher:
         event("tracking_queue_stopped", lecture_id, deleted=deleted_ok)
         return deleted_ok
 
-    async def publish_face_jpeg(self, lecture_id: str, jpeg_bytes: bytes, metadata: dict | None) -> None:
+    async def publish_face_jpeg(self, lecture_id: str, jpeg_bytes: bytes, metadata: dict | None, *, run_id: str | None = None) -> None:
         if not self._exchange:
             raise RuntimeError("publisher not connected")
 
         binding = self._bindings.get(lecture_id)
         if not binding:
             raise RuntimeError(f"lecture not started: {lecture_id}")
+        if run_id is not None and binding.run_id != run_id:
+            raise RuntimeError("lecture_run_changed")
 
         request_id = str(uuid.uuid4())
         log_fields = {key: metadata[key] for key in
@@ -170,7 +181,10 @@ class FacePublisher:
                 for k, v in metadata.items():
                     if k in {"request_id", "lecture_id", "image_b64"}:
                         continue
-                    if isinstance(v, (list, tuple, dict)):
+                    if k == "ts":
+                        # AMQP field tables may encode a Python float as single precision.
+                        headers[k] = str(v)
+                    elif isinstance(v, (list, tuple, dict)):
                         headers[k] = json.dumps(v)
                     else:
                         headers[k] = v
@@ -183,7 +197,7 @@ class FacePublisher:
             try:
                 await self._exchange.publish(msg, routing_key=binding.routing_key)
                 event("crop_published", lecture_id, request_id=request_id, bytes=len(jpeg_bytes),
-                      outcome="queued", **log_fields)
+                      outcome="queued", run_id=binding.run_id, **log_fields)
             except Exception as exc:
                 event("crop_publish_failed", lecture_id, request_id=request_id,
                       error_type=type(exc).__name__, **log_fields)
