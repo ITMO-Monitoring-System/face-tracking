@@ -53,6 +53,10 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Check runtime imports in the Linux image
         run: docker run --rm --entrypoint python itmo-ci:test -c 'from app.detector import FaceDetector; from app.rabbitmq import FacePublisher'
+      - name: Check lecture access in the Linux image
+        run: |
+          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE/tests:/app/tests:ro" itmo-ci:test \
+            -m unittest discover -s tests -p test_lecture_access.py
 
   publish:
     name: Publish to GHCR

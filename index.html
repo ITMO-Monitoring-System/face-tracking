@@ -35,6 +35,8 @@
     <div class="card" style="flex: 1; min-width: 340px;">
       <label for="lectureId">Lecture ID</label>
       <input id="lectureId" placeholder="например: 123" />
+      <label for="lectureToken">Teacher access token (JWT)</label>
+      <input id="lectureToken" type="password" autocomplete="off" />
       <div class="muted" style="margin-top: 8px;">
         WS подключение будет: <span class="pill">/ws/stream?lecture_id=&lt;ID&gt;</span>
       </div>
@@ -82,6 +84,7 @@
 
     const baseUrlEl = el("baseUrl");
     const lectureIdEl = el("lectureId");
+    const lectureTokenEl = el("lectureToken");
 
     const btnList = el("btnList");
     const btnStart = el("btnStart");
@@ -116,7 +119,8 @@
     function deriveDefaultBaseUrl() {
       // If opened via http(s), use same origin; if file://, fallback to localhost
       if (location.protocol === "http:" || location.protocol === "https:") {
-        return `${location.protocol}//${location.host}`;
+        const proxyPath = location.pathname.startsWith("/tracking/") ? "/tracking" : "";
+        return `${location.protocol}//${location.host}${proxyPath}`;
       }
       return "http://localhost:8000";
     }
@@ -142,11 +146,20 @@
       return `${wsProto}//${u.host}/ws/stream?lecture_id=${encodeURIComponent(lectureId)}`;
     }
 
-    async function apiJson(method, url, body) {
+    function getLectureToken() {
+      const token = lectureTokenEl.value.trim();
+      if (!token) throw new Error("Enter the lecture owner's access token.");
+      return token;
+    }
+
+    async function apiJson(method, url, body, token = "") {
       apiStatusEl.textContent = `${method} ${url}`;
+      const headers = new Headers();
+      if (body) headers.set("Content-Type", "application/json");
+      if (token) headers.set("Authorization", `Bearer ${token}`);
       const res = await fetch(url, {
         method,
-        headers: body ? { "Content-Type": "application/json" } : undefined,
+        headers,
         body: body ? JSON.stringify(body) : undefined,
       });
       const text = await res.text();
@@ -198,7 +211,7 @@
           auto_delete: false,
           expires_ms: null,
           message_ttl_ms: null
-        });
+        }, getLectureToken());
         startInfoEl.textContent = JSON.stringify(data, null, 2);
         log(`Lecture started: ${lectureId} (queue=${data.queue}, rk=${data.routing_key})`);
         // refresh list
@@ -216,7 +229,7 @@
         const data = await apiJson("POST", buildApiUrl(`/api/lectures/${encodeURIComponent(lectureId)}/end`), {
           if_unused: false,
           if_empty: false
-        });
+        }, getLectureToken());
         log(`Lecture ended: ${lectureId} (deleted=${data.deleted})`);
         // close WS if it was this lecture
         closeWs();

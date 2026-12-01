@@ -26,7 +26,10 @@ services:
     container_name: face-tracking
     ports:
       - "8000:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
+      LECTURE_BACKEND_URL: "${LECTURE_BACKEND_URL:-http://host.docker.internal:8080}"
       OPENCV_FFMPEG_CAPTURE_OPTIONS: "rtsp_transport;tcp|stimeout;5000000"
       RABBITMQ_URL: "amqp://guest:guest@rabbitmq_face_tracking:5672/"
       CONNECT_SERVICE_URL: "https://projctviscon.vps.webdock.cloud/recognizing/api/lecture/start"

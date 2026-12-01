@@ -105,6 +105,12 @@ docker compose up -d --build
 - `POST /api/lectures/{lecture_id}/end` - завершить лекцию
 - `GET /api/lectures` - список активных лекций
 
+Для запуска и завершения передайте JWT преподавателя, которому принадлежит лекция.
+На странице tracking вставьте токен в поле Teacher access token (JWT).
+Tracking проверяет сессию и владельца через Go API по адресу `LECTURE_BACKEND_URL`.
+При локальном запуске используется `http://127.0.0.1:8080`, при запуске через
+Docker Compose — `http://host.docker.internal:8080`. Укажите свой адрес, если Go API работает в другом месте.
+
 ### WebSocket поток
 
 - `ws://сервер:8000/ws/stream?lecture_id={id}` - поток аннотированного видео

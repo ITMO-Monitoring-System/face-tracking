@@ -5,7 +5,7 @@ import json
 import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlparse
 
 try:
@@ -14,10 +14,11 @@ try:
 except ImportError:
     pass
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
 from .camera import CameraWorker
@@ -265,15 +266,57 @@ async def _lecture_operation(lecture_id: str):
             _lecture_operations[lecture_id] = (lock, users - 1)
 
 
-@app.post("/api/lectures/{lecture_id}/start")
-async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None) -> dict:
+_lecture_bearer = HTTPBearer(auto_error=False)
+
+
+async def _owned_lecture_id(
+    lecture_id: str,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_lecture_bearer)],
+) -> int:
+    if credentials is None:
+        raise HTTPException(
+            status_code=401, detail="Требуется войти в систему", headers={"WWW-Authenticate": "Bearer"},
+        )
     try:
         numeric_id = int(lecture_id)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Некорректный ID лекции")
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Некорректный ID лекции") from error
     if not lecture_id.isascii() or not lecture_id.isdecimal() or not 0 < numeric_id <= 2**63 - 1:
         raise HTTPException(status_code=400, detail="Некорректный ID лекции")
 
+    backend_url = settings.lecture_backend_url.rstrip("/")
+    client: httpx.AsyncClient = app.state.http_client
+    try:
+        session = await client.get(
+            f"{backend_url}/api/auth/me",
+            headers={"Authorization": f"Bearer {credentials.credentials}"},
+            timeout=5,
+        )
+        if session.status_code == 401:
+            raise HTTPException(
+                status_code=401, detail="Требуется войти в систему", headers={"WWW-Authenticate": "Bearer"},
+            )
+        session.raise_for_status()
+        actor = session.json()
+        if actor.get("role") != "teacher" or not actor.get("isu"):
+            raise HTTPException(status_code=403, detail="Управлять лекцией может её преподаватель")
+
+        lecture = await client.get(f"{backend_url}/api/lectures/{numeric_id}", timeout=5)
+        if lecture.status_code == 404:
+            raise HTTPException(status_code=404, detail="Лекция с таким ID не найдена")
+        lecture.raise_for_status()
+        if lecture.json().get("teacher_id") != actor["isu"]:
+            raise HTTPException(status_code=403, detail="Управлять лекцией может её преподаватель")
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError, AttributeError) as error:
+        raise HTTPException(status_code=503, detail="Не удалось проверить доступ к лекции") from error
+    return numeric_id
+
+
+@app.post("/api/lectures/{lecture_id}/start")
+async def start_lecture(
+    numeric_id: Annotated[int, Depends(_owned_lecture_id)],
+    req: LectureStartRequest | None = None,
+) -> dict:
     lecture_id = str(numeric_id)
     async with _lecture_operation(lecture_id):
         return await _start_lecture(lecture_id, numeric_id, req or LectureStartRequest())
@@ -281,17 +324,6 @@ async def start_lecture(lecture_id: str, req: LectureStartRequest | None = None)
 
 async def _start_lecture(lecture_id: str, numeric_id: int, req: LectureStartRequest) -> dict:
     client: httpx.AsyncClient = app.state.http_client
-    if settings.lecture_backend_url:
-        url = f"{settings.lecture_backend_url.rstrip('/')}/api/service/lecture/{numeric_id}/exists"
-        try:
-            check = await client.get(url, timeout=5)
-            if check.status_code == 404 and check.json().get("error") == "lecture_not_found":
-                raise HTTPException(status_code=404, detail="Лекция с таким ID не найдена")
-            if check.status_code != 204:
-                raise HTTPException(status_code=503, detail="Не удалось проверить ID лекции в backend")
-        except (httpx.RequestError, ValueError, AttributeError) as error:
-            raise HTTPException(status_code=503, detail="Не удалось проверить ID лекции в backend") from error
-
     try:
         archive = await control_lecture_archive(settings.lecture_logging_socket, "start", lecture_id)
     except Exception as e:
@@ -398,7 +430,11 @@ async def _start_lecture(lecture_id: str, numeric_id: int, req: LectureStartRequ
 
 
 @app.post("/api/lectures/{lecture_id}/end")
-async def end_lecture(lecture_id: str, req: LectureEndRequest | None = None) -> dict:
+async def end_lecture(
+    numeric_id: Annotated[int, Depends(_owned_lecture_id)],
+    req: LectureEndRequest | None = None,
+) -> dict:
+    lecture_id = str(numeric_id)
     async with _lecture_operation(lecture_id):
         return await _end_lecture(lecture_id, req or LectureEndRequest())
 
