@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from threading import Lock
 from typing import List, Tuple
 
@@ -82,6 +82,10 @@ class IoUTracker:
         results: List[TrackedFace] = []
 
         with self._lock:
+            expired = [tid for tid, tr in self._tracks.items() if now - tr.last_seen_ts > self._max_age]
+            for tid in expired:
+                del self._tracks[tid]
+
             # Жадный матчинг: для каждого face берём трек с максимальным IoU выше порога.
             assigned_tracks: set[int] = set()
             face_to_track: List[Tuple[int, int | None, float]] = []  # (face_idx, track_id, iou)
@@ -120,20 +124,19 @@ class IoUTracker:
                     tr.bbox = face
                     tr.last_seen_ts = now
                     tr.miss_count = 0
-                    # Публиковать если ещё ни разу не успешно опубликован,
-                    # либо прошло достаточно времени.
-                    should = (
-                        tr.last_published_ts <= 0.0
-                        or (now - tr.last_published_ts) >= self._republish
-                    )
-                    results.append(TrackedFace(face=face, track_id=tid, should_publish=should))
-
-            # Чистка старых треков.
-            to_drop = [tid for tid, tr in self._tracks.items() if (now - tr.last_seen_ts) > self._max_age]
-            for tid in to_drop:
-                self._tracks.pop(tid, None)
+                    results.append(TrackedFace(face=face, track_id=tid, should_publish=self._can_publish(tr, now)))
 
         return results
+
+    def _can_publish(self, track: Track, now: float) -> bool:
+        return track.last_published_ts <= 0.0 or now - track.last_published_ts >= self._republish
+
+    def can_publish(self, track_id: int, ts: float | None = None) -> bool:
+        """Проверить интервал с учётом публикаций после последнего update()."""
+        now = float(ts) if ts is not None else time.time()
+        with self._lock:
+            track = self._tracks.get(track_id)
+            return track is not None and self._can_publish(track, now)
 
     def mark_published(self, track_ids: List[int], ts: float | None = None) -> None:
         """Отметить треки как успешно опубликованные — чтобы не публиковать их повторно до republish_interval."""

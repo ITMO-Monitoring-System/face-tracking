@@ -1,0 +1,321 @@
+import asyncio
+import json
+import unittest
+from contextlib import asynccontextmanager
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import cv2
+import numpy as np
+
+from app import main
+from app.detector import FaceBox
+
+
+class BrowserSocket:
+    def __init__(self):
+        self.incoming = asyncio.Queue()
+        self.outgoing = asyncio.Queue()
+        self.scope = {
+            "type": "websocket",
+            "path": "/ws/stream",
+            "query_string": b"lecture_id=9&run_id=test-run",
+            "headers": [],
+        }
+
+    async def receive(self):
+        message = await self.incoming.get()
+        self.incoming.task_done()
+        return message
+
+    async def send(self, message):
+        self.outgoing.put_nowait(message)
+
+    async def frame(self, shade=0):
+        image = np.full((64, 64, 3), shade, dtype=np.uint8)
+        _, jpeg = cv2.imencode(".jpg", image)
+        await self.deliver({"type": "websocket.receive", "bytes": jpeg.tobytes()})
+
+    async def recognize(self):
+        await self.deliver({"type": "websocket.receive", "text": '{"type":"recognize_now"}'})
+
+    async def deliver(self, message):
+        self.incoming.put_nowait(message)
+        await asyncio.wait_for(self.incoming.join(), timeout=3)
+
+    async def next_message(self):
+        return await asyncio.wait_for(self.outgoing.get(), timeout=3)
+
+
+class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.face = FaceBox(6, 8, 24, 24)
+        self.frame_ts = 100.0
+        self.enterContext(patch.object(main, "time", SimpleNamespace(time=lambda: self.frame_ts)))
+        self.enterContext(patch.multiple(
+            main.settings,
+            auto_publish_interval=0.0,
+            publish_mode="faces",
+            tracker_enabled=True,
+            tracker_iou_threshold=0.3,
+            tracker_republish_interval=30.0,
+            tracker_max_age=5.0,
+        ))
+        self.detect = self.enterContext(patch.object(main.detector, "detect", return_value=[self.face]))
+        self.publish = self.enterContext(patch.object(main.publisher, "publish_face_jpeg", new_callable=AsyncMock))
+        self.enterContext(patch.object(
+            main.publisher, "lecture_binding", return_value=SimpleNamespace(run_id="test-run"),
+        ))
+        self.log = self.enterContext(patch.object(main, "event"))
+
+    @asynccontextmanager
+    async def connect(self):
+        socket = BrowserSocket()
+        socket.incoming.put_nowait({"type": "websocket.connect"})
+        task = asyncio.create_task(main.app(socket.scope, socket.receive, socket.send))
+        try:
+            self.assertEqual((await socket.next_message())["type"], "websocket.accept")
+            yield socket
+        finally:
+            socket.incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+            await asyncio.wait_for(task, timeout=3)
+
+    async def receive(self, socket, expected_type):
+        message = await socket.next_message()
+        self.assertEqual(message["type"], "websocket.send")
+        payload = json.loads(message["text"])
+        self.assertEqual(payload["type"], expected_type)
+        return payload
+
+    async def recognize(self, socket):
+        await socket.recognize()
+        return (await self.receive(socket, "recognize_result"))["data"]
+
+    def published_metadata(self):
+        return [call.kwargs["metadata"] for call in self.publish.await_args_list]
+
+    async def test_idle_socket_detects_once_and_manual_reuses_result(self):
+        async with self.connect() as socket:
+            await socket.recognize()
+            self.assertEqual((await self.receive(socket, "error"))["error"], "no_frame_yet")
+            await socket.frame()
+            detected = await self.receive(socket, "faces")
+            await asyncio.sleep(0.12)
+            self.detect.assert_called_once()
+
+            self.assertEqual((await self.recognize(socket))["published"], 1)
+            skipped = await self.recognize(socket)
+            self.assertEqual(skipped["published"], 0)
+            self.assertTrue(skipped["skipped_by_tracker"])
+
+        self.detect.assert_called_once()
+        self.publish.assert_awaited_once()
+        self.assertEqual(self.publish.await_args.kwargs["run_id"], "test-run")
+        metadata, = self.published_metadata()
+        self.assertEqual((metadata["frame_sequence"], metadata["ts"]), (1, detected["ts"]))
+
+    async def test_newest_frame_replaces_pending_frames_and_serves_waiting_command(self):
+        first_started, release_first = Event(), Event()
+
+        def detect(frame):
+            shade = int(frame[0, 0, 0])
+            if shade == 10:
+                first_started.set()
+                if not release_first.wait(3):
+                    raise TimeoutError("first detection was not released")
+            return [FaceBox(shade, 8, 16, 16)]
+
+        self.detect.side_effect = detect
+        async with self.connect() as socket:
+            await socket.frame(10)
+            try:
+                self.assertTrue(await asyncio.to_thread(first_started.wait, 2))
+                await socket.frame(20)
+                await socket.recognize()
+                await socket.frame(30)
+                self.frame_ts = 104.0
+                await socket.frame(40)
+            finally:
+                release_first.set()
+            self.assertEqual((await self.receive(socket, "faces"))["ts"], 100.0)
+            self.assertEqual((await self.receive(socket, "faces"))["ts"], 104.0)
+            self.assertEqual((await self.receive(socket, "recognize_result"))["data"]["published"], 1)
+
+        self.assertEqual([int(call.args[0][0, 0, 0]) for call in self.detect.call_args_list], [10, 40])
+        metadata, = self.published_metadata()
+        self.assertEqual((metadata["frame_sequence"], metadata["ts"]), (4, 104.0))
+        self.assertEqual(metadata["original_bbox"], [40, 8, 16, 16])
+        x, y, w, h = metadata["face_bbox"]
+        crop_x, crop_y, _, _ = metadata["crop_bbox"]
+        self.assertEqual([x + crop_x, y + crop_y, w, h], metadata["original_bbox"])
+        jpeg = np.frombuffer(self.publish.await_args.args[1], dtype=np.uint8)
+        self.assertAlmostEqual(int(cv2.imdecode(jpeg, cv2.IMREAD_COLOR)[0, 0, 0]), 40, delta=2)
+        counts, = [call.kwargs for call in self.log.call_args_list if call.args[0] == "camera_frame_counts"]
+        self.assertEqual(counts["frames_received"], 4)
+        self.assertEqual(counts["frames_dropped"], 2)
+        self.assertEqual(counts["detect_passes"], counts["frames_processed"])
+        self.assertEqual(counts["frames_processed"], 2)
+        self.assertEqual(metadata["stream_id"], counts["stream_id"])
+
+    async def test_track_follows_motion_and_short_misses_then_expires(self):
+        self.enterContext(patch.object(main.settings, "tracker_republish_interval", 0.0))
+        update = self.enterContext(patch.object(
+            main.IoUTracker, "update", autospec=True, side_effect=main.IoUTracker.update,
+        ))
+        self.detect.side_effect = [
+            [FaceBox(2, 8, 24, 24)], [FaceBox(12, 8, 24, 24)], [FaceBox(22, 8, 24, 24)],
+            [], [FaceBox(22, 8, 24, 24)], [FaceBox(22, 8, 24, 24)],
+        ]
+        async with self.connect() as socket:
+            for step, timestamp in enumerate((100.0, 101.0, 102.0, 103.0, 104.0, 110.0)):
+                self.frame_ts = timestamp
+                await socket.frame()
+                await self.receive(socket, "faces")
+                if step != 1:  # Intermediate motion is observed without a publish.
+                    result = await self.recognize(socket)
+                    self.assertEqual(result["published"], int(step != 3))
+
+        self.assertEqual([m["track_id"] for m in self.published_metadata()], [1, 1, 1, 2])
+        self.assertEqual([m["frame_sequence"] for m in self.published_metadata()], [1, 3, 5, 6])
+        self.assertEqual([len(call.args[1]) for call in update.call_args_list], [1, 1, 1, 0, 1, 1])
+
+    async def test_independent_sockets_publish_identical_faces(self):
+        async with self.connect() as first, self.connect() as second:
+            for socket in (first, second):
+                await socket.frame()
+                await self.receive(socket, "faces")
+                self.assertEqual((await self.recognize(socket))["published"], 1)
+
+        first, second = self.published_metadata()
+        self.assertEqual((first["track_id"], second["track_id"]), (1, 1))
+        self.assertNotEqual(first["stream_id"], second["stream_id"])
+
+    async def test_manual_and_auto_share_one_publication_during_inference_and_publish(self):
+        self.enterContext(patch.multiple(main.settings, auto_publish_interval=0.01, tracker_enabled=False))
+        detection_started, release_detection = Event(), Event()
+        publish_started, release_publish = asyncio.Event(), asyncio.Event()
+
+        def detect(frame):
+            detection_started.set()
+            if not release_detection.wait(3):
+                raise TimeoutError("detection was not released")
+            return [self.face]
+
+        async def publish(*args, **kwargs):
+            publish_started.set()
+            await asyncio.wait_for(release_publish.wait(), timeout=3)
+
+        self.detect.side_effect = detect
+        self.publish.side_effect = publish
+        async with self.connect() as socket:
+            await socket.frame()
+            try:
+                self.assertTrue(await asyncio.to_thread(detection_started.wait, 2))
+                await socket.recognize()
+            finally:
+                release_detection.set()
+            await self.receive(socket, "faces")
+            try:
+                await asyncio.wait_for(publish_started.wait(), timeout=3)
+                await socket.recognize()
+            finally:
+                release_publish.set()
+            auto = (await self.receive(socket, "auto_publish"))["data"]
+            manual = [(await self.receive(socket, "recognize_result"))["data"] for _ in range(2)]
+            self.assertEqual(auto["published"], 1)
+            self.assertEqual(manual, [auto, auto])
+            await asyncio.sleep(0.1)
+
+        self.detect.assert_called_once()
+        self.publish.assert_awaited_once()
+
+    async def test_skipped_crop_does_not_shift_track_id_or_mark_missing_crop(self):
+        self.detect.return_value = [FaceBox(1000, 8, 24, 24), self.face]
+        async with self.connect() as socket:
+            await socket.frame()
+            await self.receive(socket, "faces")
+            self.assertEqual((await self.recognize(socket))["published"], 1)
+            remaining = await self.recognize(socket)
+            self.assertEqual((remaining["published"], remaining["faces"]), (0, 1))
+            self.assertNotIn("skipped_by_tracker", remaining)
+
+        metadata, = self.published_metadata()
+        self.assertEqual(metadata["track_id"], 2)
+        self.assertEqual(metadata["original_bbox"], [6, 8, 24, 24])
+
+    async def test_retry_after_broker_error_only_publishes_unconfirmed_crop(self):
+        self.detect.return_value = [self.face, FaceBox(36, 8, 24, 24)]
+        self.publish.side_effect = [None, RuntimeError("broker unavailable"), None]
+        async with self.connect() as socket:
+            await socket.frame()
+            await self.receive(socket, "faces")
+            await socket.recognize()
+            self.assertEqual((await self.receive(socket, "error"))["error"], "publish_failed")
+            self.assertEqual((await self.recognize(socket))["published"], 1)
+            self.assertTrue((await self.recognize(socket))["skipped_by_tracker"])
+
+        self.assertEqual([m["track_id"] for m in self.published_metadata()], [1, 2, 2])
+        self.detect.assert_called_once()
+
+    async def test_full_frame_mode_keeps_all_boxes_in_one_message(self):
+        self.enterContext(patch.object(main.settings, "publish_mode", "frame"))
+        self.detect.return_value = [self.face, FaceBox(36, 8, 24, 24)]
+        async with self.connect() as socket:
+            await socket.frame()
+            await self.receive(socket, "faces")
+            result = await self.recognize(socket)
+
+        self.assertEqual((result["published"], result["faces"], result["mode"]), (1, 2, "frame"))
+        metadata, = self.published_metadata()
+        self.assertEqual(metadata["type"], "full_frame")
+        self.assertEqual(metadata["bbox"], [0, 0, 64, 64])
+        self.assertEqual(metadata["faces_bboxes"], [[6, 8, 24, 24], [36, 8, 24, 24]])
+        self.assertNotIn("track_id", metadata)
+
+    async def test_disabled_tracker_does_not_filter_repeat_requests(self):
+        self.enterContext(patch.object(main.settings, "tracker_enabled", False))
+        async with self.connect() as socket:
+            await socket.frame()
+            await self.receive(socket, "faces")
+            for _ in range(2):
+                self.assertEqual((await self.recognize(socket))["published"], 1)
+
+        self.assertEqual(len(self.published_metadata()), 2)
+        for metadata in self.published_metadata():
+            self.assertNotIn("track_id", metadata)
+        self.detect.assert_called_once()
+
+    async def test_disconnect_keeps_detector_serialized_until_worker_returns(self):
+        first_started, release_first, second_entered = Event(), Event(), Event()
+        second_worker_started = Event()
+        detect_faces = main._detect_faces
+
+        def observed_worker(frame):
+            if frame[0, 0, 0] == 20:
+                second_worker_started.set()
+            return detect_faces(frame)
+
+        def detect(frame):
+            if frame[0, 0, 0] == 10:
+                first_started.set()
+                if not release_first.wait(3):
+                    raise TimeoutError("first detection was not released")
+            else:
+                second_entered.set()
+            return [self.face]
+
+        self.detect.side_effect = detect
+        self.enterContext(patch.object(main, "_detect_faces", side_effect=observed_worker))
+        try:
+            async with self.connect() as first:
+                await first.frame(10)
+                self.assertTrue(await asyncio.to_thread(first_started.wait, 2))
+            async with self.connect() as second:
+                await second.frame(20)
+                self.assertTrue(await asyncio.to_thread(second_worker_started.wait, 2))
+                self.assertFalse(await asyncio.to_thread(second_entered.wait, 0.1))
+                release_first.set()
+                await self.receive(second, "faces")
+        finally:
+            release_first.set()

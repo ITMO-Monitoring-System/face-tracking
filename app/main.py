@@ -4,7 +4,10 @@ import asyncio
 import json
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from threading import Lock
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
@@ -14,6 +17,8 @@ try:
 except ImportError:
     pass
 
+import cv2
+import numpy as np
 from fastapi import Depends, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
@@ -23,9 +28,9 @@ from pydantic import BaseModel
 
 from .camera import CameraWorker
 from .config import settings
-from .detector import FaceDetector
+from .detector import FaceBox, FaceDetector
 from .rabbitmq import FacePublisher
-from .tracker import IoUTracker
+from .tracker import IoUTracker, TrackedFace
 from .logging_utils import setup as setup_logging, event
 from .lecture_logging import control as control_lecture_archive
 
@@ -74,13 +79,21 @@ publisher = FacePublisher(
     lecture_routing_key_template=settings.lecture_routing_key_template,
 )
 
-# Один tracker на процесс — состояние треков переживает между кадрами.
+# Трекер для кадров с серверной камеры.
 # При смене лекции вызывается tracker.reset() (см. lecture_start/end).
 tracker = IoUTracker(
     iou_threshold=settings.tracker_iou_threshold,
     republish_interval=settings.tracker_republish_interval,
     max_age=settings.tracker_max_age,
 )
+
+_detector_lock = Lock()
+
+
+def _detect_faces(frame: np.ndarray) -> list[FaceBox]:
+    # Отмена задачи WebSocket не прерывает уже запущенный вызов MediaPipe.
+    with _detector_lock:
+        return detector.detect(frame)
 
 
 # ──────────────────────────────────────────────
@@ -472,7 +485,7 @@ async def publish_current_faces(lecture_id: str) -> dict:
     if frame is None:
         return {"published": 0, "error": "no_frame_yet", "lecture_id": lecture_id}
 
-    faces = detector.detect(frame)
+    faces = await asyncio.to_thread(_detect_faces, frame)
 
     if len(faces) == 0:
         return {"published": 0, "faces": 0, "ts": ts, "lecture_id": lecture_id}
@@ -563,11 +576,22 @@ async def publish_current_faces(lecture_id: str) -> dict:
 # WebSocket stream
 # ──────────────────────────────────────────────
 
+@dataclass(frozen=True)
+class _BrowserFrame:
+    image: np.ndarray
+    ts: float
+    sequence: int
+
+
+@dataclass(frozen=True)
+class _BrowserDetection:
+    frame: _BrowserFrame
+    faces: list[FaceBox]
+    tracked_faces: list[TrackedFace]
+
+
 @app.websocket("/ws/stream")
 async def ws_stream(ws: WebSocket) -> None:
-    import cv2
-    import numpy as np
-
     lecture_id = ws.query_params.get("lecture_id")
     await ws.accept()
 
@@ -585,6 +609,14 @@ async def ws_stream(ws: WebSocket) -> None:
 
     stream_id = uuid.uuid4().hex[:12]
     event("camera_stream_opened", lecture_id, stream_id=stream_id)
+    publish_full_frame = settings.publish_mode == "frame"
+    stream_tracker = None
+    if settings.tracker_enabled and not publish_full_frame:
+        stream_tracker = IoUTracker(
+            iou_threshold=settings.tracker_iou_threshold,
+            republish_interval=settings.tracker_republish_interval,
+            max_age=settings.tracker_max_age,
+        )
 
     async def send(payload: dict) -> None:
         try:
@@ -599,182 +631,179 @@ async def ws_stream(ws: WebSocket) -> None:
              "frames_dropped": 0, "detect_passes": 0, "faces_detected": 0,
              "frames_without_face": 0}
 
-    # Shared state for browser-camera mode
-    browser_frame = None  # latest decoded frame from browser
-    browser_frame_ts: float = 0.0
-    frame_sequence = 0
-    frame_lock = asyncio.Lock()
+    browser_frame: _BrowserFrame | None = None  # Latest decoded JPEG, replaced by receiver.
+    last_started_sequence = 0
+    manual_requests: deque[int] = deque()
+    work_ready = asyncio.Event()
 
-    last_auto_publish = 0.0
-    last_face_count = 0
+    async def _publish_detected_frame(detection: _BrowserDetection) -> dict:
+        frame = detection.frame
+        faces = detection.faces
+        result = {"published": 0, "faces": len(faces), "ts": frame.ts, "lecture_id": lecture_id}
+        if not faces:
+            return result
 
-    async def _publish_faces_from_frame(frame, ts: float, faces=None, sequence: int | None = None) -> dict:
-        """Detect faces in frame and publish crops to RabbitMQ.
-
-        Если faces передан — пропускаем повторный detect (faces уже найдены вызывающим).
-        """
-        if faces is None:
-            faces = detector.detect(frame)
-        if len(faces) == 0:
-            return {"published": 0, "faces": 0, "ts": ts, "lecture_id": lecture_id}
-
-        # Трекинг: фильтруем лица, которые недавно публиковались (повторное распознавание
-        # того же человека не нужно). На полном кадре (publish_mode=frame) фильтрация не
-        # применяется — там публикуется один JPEG с метаданными всех лиц.
-        if settings.tracker_enabled and getattr(settings, "publish_mode", "faces") != "frame":
-            tracked = tracker.update(faces, ts=ts)
-            face_indices_to_publish = [i for i, tf in enumerate(tracked) if tf.should_publish]
-            track_ids_published = [tracked[i].track_id for i in face_indices_to_publish]
-            if not face_indices_to_publish:
-                return {
-                    "published": 0,
-                    "faces": len(faces),
-                    "tracked": len(tracked),
-                    "ts": ts,
-                    "lecture_id": lecture_id,
-                    "skipped_by_tracker": True,
-                }
-            faces = [faces[i] for i in face_indices_to_publish]
-        else:
-            track_ids_published = []
-
-        if getattr(settings, "publish_mode", "faces") == "frame":
-            h, w = frame.shape[:2]
-            jpeg = camera.encode_jpeg(frame, settings.jpeg_quality_crops)
+        h_frame, w_frame = frame.image.shape[:2]
+        frame_metadata = {
+            "ts": frame.ts,
+            "camera_source": "browser",
+            "stream_id": stream_id,
+            "frame_sequence": frame.sequence,
+            "lecture_id": lecture_id,
+            "frame_wh": [w_frame, h_frame],
+        }
+        if publish_full_frame:
+            jpeg = camera.encode_jpeg(frame.image, settings.jpeg_quality_crops)
             metadata = {
+                **frame_metadata,
                 "type": "full_frame",
-                "ts": ts,
-                "camera_source": "browser",
-                "stream_id": stream_id,
-                "frame_sequence": sequence,
-                "lecture_id": lecture_id,
                 "idx": 0,
-                "bbox": [0, 0, w, h],
+                "bbox": [0, 0, w_frame, h_frame],
                 "faces_bboxes": [[f.x, f.y, f.w, f.h] for f in faces],
                 "faces": len(faces),
-                "frame_wh": [w, h],
             }
             await publisher.publish_face_jpeg(lecture_id, jpeg, metadata=metadata, run_id=binding.run_id)
-            return {"published": 1, "faces": len(faces), "ts": ts, "lecture_id": lecture_id, "mode": "frame"}
+            return {**result, "published": 1, "mode": "frame"}
 
-        crops = detector.crop_faces(
-            frame, faces,
-            pad_x_ratio=settings.face_pad_x_ratio,
-            pad_y_ratio=settings.face_pad_y_ratio,
-            top_extra_ratio=settings.face_top_extra_ratio,
-            bottom_extra_ratio=settings.face_bottom_extra_ratio,
-            make_square=settings.face_crop_make_square,
-        )
-        h_frame, w_frame = frame.shape[:2]
+        candidates: list[tuple[FaceBox, int | None]]
+        if stream_tracker is not None:
+            candidates = [
+                (tracked.face, tracked.track_id)
+                for tracked in detection.tracked_faces
+                if stream_tracker.can_publish(tracked.track_id)
+            ]
+            if not candidates:
+                return {**result, "tracked": len(detection.tracked_faces), "skipped_by_tracker": True}
+        else:
+            candidates = [(face, None) for face in faces]
+
         published = 0
-        for idx, fc in enumerate(crops):
+        for face, track_id in candidates:
+            crops = detector.crop_faces(
+                frame.image, [face],
+                pad_x_ratio=settings.face_pad_x_ratio,
+                pad_y_ratio=settings.face_pad_y_ratio,
+                top_extra_ratio=settings.face_top_extra_ratio,
+                bottom_extra_ratio=settings.face_bottom_extra_ratio,
+                make_square=settings.face_crop_make_square,
+            )
+            if not crops:
+                continue
+            fc = crops[0]
             crop = fc.image
             h_crop, w_crop = crop.shape[:2]
             jpeg = camera.encode_jpeg(crop, settings.jpeg_quality_crops)
             metadata = {
+                **frame_metadata,
                 "type": "face_head_crop",
-                "ts": ts,
-                "camera_source": "browser",
-                "stream_id": stream_id,
-                "frame_sequence": sequence,
-                "idx": idx,
-                "lecture_id": lecture_id,
+                "idx": published,
                 "bbox": [0, 0, w_crop, h_crop],
                 "face_bbox": [fc.face_in_crop.x, fc.face_in_crop.y, fc.face_in_crop.w, fc.face_in_crop.h],
                 "original_bbox": [fc.face.x, fc.face.y, fc.face.w, fc.face.h],
                 "crop_bbox": [fc.crop_box.x, fc.crop_box.y, fc.crop_box.w, fc.crop_box.h],
-                "frame_wh": [w_frame, h_frame],
                 "crop_wh": [w_crop, h_crop],
             }
-            if track_ids_published:
-                metadata["track_id"] = track_ids_published[idx]
+            if track_id is not None:
+                metadata["track_id"] = track_id
             await publisher.publish_face_jpeg(lecture_id, jpeg, metadata=metadata, run_id=binding.run_id)
+            if stream_tracker is not None and track_id is not None:
+                stream_tracker.mark_published([track_id])
             published += 1
-        if track_ids_published:
-            tracker.mark_published(track_ids_published, ts=ts)
-        return {"published": published, "faces": len(faces), "ts": ts, "lecture_id": lecture_id, "mode": "faces"}
+        return {**result, "published": published, "faces": len(candidates), "mode": "faces"}
 
     async def processor() -> None:
-        """Process browser frames: detect → annotate → send back + auto-publish."""
-        nonlocal last_auto_publish, last_face_count
-        loop = asyncio.get_event_loop()
+        """Process the latest JPEG and publish from its cached detections."""
+        nonlocal last_started_sequence
+        loop = asyncio.get_running_loop()
         last_stats = loop.time()
-        last_processed_sequence = 0
+        last_auto_publish = float("-inf")
+        last_face_count = 0
+        detection: _BrowserDetection | None = None
         while True:
-            async with frame_lock:
-                frame = browser_frame
-                ts = browser_frame_ts
-                sequence = frame_sequence
-
-            if loop.time() - last_stats >= 30:
-                frame_wh = [frame.shape[1], frame.shape[0]] if frame is not None else None
+            frame = browser_frame
+            now = loop.time()
+            if now - last_stats >= 30:
+                frame_wh = [frame.image.shape[1], frame.image.shape[0]] if frame is not None else None
                 event("camera_frame_counts", lecture_id,
                       stream_id=stream_id,
-                      window_seconds=round(loop.time() - last_stats, 2),
+                      window_seconds=round(now - last_stats, 2),
                       frame_wh=frame_wh, **stats)
                 stats.update({key: 0 for key in stats})
-                last_stats = loop.time()
+                last_stats = now
 
-            if frame is None:
-                await asyncio.sleep(0.05)
+            if frame is None or (frame.sequence == last_started_sequence and not manual_requests):
+                work_ready.clear()
+                try:
+                    await asyncio.wait_for(work_ready.wait(), timeout=30 - (now - last_stats))
+                except TimeoutError:
+                    pass
                 continue
 
-            # Run blocking MediaPipe inference in thread pool to avoid freezing event loop
-            faces = await loop.run_in_executor(None, detector.detect, frame)
-            stats["detect_passes"] += 1
-            current_time = loop.time()
-            if sequence > last_processed_sequence:
-                stats["frames_dropped"] += sequence - last_processed_sequence - 1
+            fresh_frame = frame.sequence > last_started_sequence
+            if detection is None or fresh_frame:
+                last_started_sequence = frame.sequence
+                faces = await asyncio.to_thread(_detect_faces, frame.image)
+                tracked_faces = stream_tracker.update(faces, ts=frame.ts) if stream_tracker is not None else []
+                detection = _BrowserDetection(frame, faces, tracked_faces)
+                stats["detect_passes"] += 1
                 stats["frames_processed"] += 1
                 stats["faces_detected"] += len(faces)
                 stats["frames_without_face"] += int(not faces)
-                last_processed_sequence = sequence
 
-            # Отправляем не annotated JPEG, а нормализованные bbox-ы — браузер рисует
-            # их поверх собственного <video>. Экономит ~100KB/кадр на сети и encode_jpeg на CPU.
-            h_frame, w_frame = frame.shape[:2]
-            faces_payload = [
-                [
-                    round(f.x / w_frame, 4) if w_frame else 0.0,
-                    round(f.y / h_frame, 4) if h_frame else 0.0,
-                    round(f.w / w_frame, 4) if w_frame else 0.0,
-                    round(f.h / h_frame, 4) if h_frame else 0.0,
-                ]
-                for f in faces
-            ]
-            await send({
-                "type": "faces",
-                "ts": ts,
-                "faces": faces_payload,
-                "frame_wh": [w_frame, h_frame],
-            })
+                # Браузер рисует нормализованные рамки поверх собственного видео.
+                h_frame, w_frame = frame.image.shape[:2]
+                await send({
+                    "type": "faces",
+                    "ts": frame.ts,
+                    "faces": [
+                        [round(f.x / w_frame, 4), round(f.y / h_frame, 4),
+                         round(f.w / w_frame, 4), round(f.h / h_frame, 4)]
+                        for f in faces
+                    ],
+                    "frame_wh": [w_frame, h_frame],
+                })
 
-            # Auto-publish face crops to RabbitMQ
-            if settings.auto_publish_interval > 0:
-                time_since_last = current_time - last_auto_publish
-                should_publish = (
-                    time_since_last >= settings.auto_publish_interval
-                    and len(faces) > 0
-                    and (
-                        len(faces) != last_face_count
-                        or time_since_last >= settings.auto_publish_interval * 1.5
-                    )
-                )
-                if should_publish:
-                    try:
-                        result = await _publish_faces_from_frame(frame, ts, faces=faces, sequence=sequence)
-                    except Exception as e:
-                        event("auto_publish_failed", lecture_id, error_type=type(e).__name__)
-                    else:
+            face_count = len(detection.faces)
+            current_time = loop.time()
+            interval = settings.auto_publish_interval
+            time_since_last = current_time - last_auto_publish
+            auto_due = (
+                fresh_frame and interval > 0 and face_count > 0 and time_since_last >= interval
+                and (face_count != last_face_count or time_since_last >= interval * 1.5)
+            )
+            manual_due = bool(manual_requests) and manual_requests[0] <= frame.sequence
+            if auto_due or manual_due:
+                publish_error = None
+                try:
+                    result = await _publish_detected_frame(detection)
+                except Exception as error:
+                    publish_error = type(error).__name__
+                    if auto_due:
+                        event("auto_publish_failed", lecture_id, error_type=publish_error)
+                    manual_response = {"type": "error", "error": "publish_failed", "lecture_id": lecture_id}
+                else:
+                    if auto_due:
                         await send({"type": "auto_publish", "data": result})
                         last_auto_publish = current_time
-                        last_face_count = len(faces)
+                        last_face_count = face_count
+                    manual_response = {"type": "recognize_result", "data": result}
 
-            await asyncio.sleep(0.03)  # ~30fps cap for processing
+                # Команды для этого кадра могли прийти во время публикации.
+                manual_replies = 0
+                while manual_requests and manual_requests[0] <= frame.sequence:
+                    manual_requests.popleft()
+                    manual_replies += 1
+                if manual_replies and publish_error is not None:
+                    event("manual_publish_failed", lecture_id, error_type=publish_error)
+                for _ in range(manual_replies):
+                    await send(manual_response)
+
+            if fresh_frame:
+                await asyncio.sleep(0.03)  # ~30fps cap for processing
 
     async def receiver() -> None:
         """Receive binary JPEG frames and text JSON commands from browser."""
-        nonlocal browser_frame, browser_frame_ts, frame_sequence
+        nonlocal browser_frame
         while True:
             msg = await ws.receive()
             ws_type = msg.get("type", "")
@@ -785,36 +814,28 @@ async def ws_stream(ws: WebSocket) -> None:
                 arr = np.frombuffer(raw, dtype=np.uint8)
                 decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                 if decoded is not None:
-                    async with frame_lock:
-                        browser_frame = decoded
-                        browser_frame_ts = time.time()
-                        frame_sequence += 1
-                        stats["frames_received"] += 1
-                        stats["bytes_received"] += len(raw)
+                    previous_sequence = browser_frame.sequence if browser_frame is not None else 0
+                    if previous_sequence > last_started_sequence:
+                        stats["frames_dropped"] += 1
+                    browser_frame = _BrowserFrame(decoded, time.time(), previous_sequence + 1)
+                    stats["frames_received"] += 1
+                    stats["bytes_received"] += len(raw)
+                    work_ready.set()
                 continue
 
             # Text message = JSON command
             if ws_type == "websocket.receive" and "text" in msg and msg["text"]:
                 try:
-                    payload: dict[str, Any] = json.loads(msg["text"])
-                except Exception:
+                    payload = json.loads(msg["text"])
+                except json.JSONDecodeError:
                     continue
 
-                if payload.get("type") == "recognize_now":
-                    async with frame_lock:
-                        frame = browser_frame
-                        ts = browser_frame_ts
-                        sequence = frame_sequence
-                    if frame is None:
+                if isinstance(payload, dict) and payload.get("type") == "recognize_now":
+                    if browser_frame is None:
                         await send({"type": "error", "error": "no_frame_yet", "lecture_id": lecture_id})
-                        continue
-                    try:
-                        result = await _publish_faces_from_frame(frame, ts, sequence=sequence)
-                    except Exception as e:
-                        event("manual_publish_failed", lecture_id, error_type=type(e).__name__)
-                        await send({"type": "error", "error": "publish_failed", "lecture_id": lecture_id})
                     else:
-                        await send({"type": "recognize_result", "data": result})
+                        manual_requests.append(browser_frame.sequence)
+                        work_ready.set()
                 continue
 
             # WebSocket disconnect
@@ -834,7 +855,7 @@ async def ws_stream(ws: WebSocket) -> None:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         event("camera_frame_counts", lecture_id, stream_id=stream_id,
-              frame_wh=[browser_frame.shape[1], browser_frame.shape[0]] if browser_frame is not None else None,
+              frame_wh=[browser_frame.image.shape[1], browser_frame.image.shape[0]] if browser_frame is not None else None,
               **stats)
         event("camera_stream_closed", lecture_id, stream_id=stream_id)
 
