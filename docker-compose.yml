@@ -50,15 +50,28 @@ services:
       # MediaPipe Face Detection
       # FACE_MIN_CONFIDENCE: порог детекции (0.0–1.0, по умолчанию 0.5)
       # FACE_MODEL_SELECTION: 0 = до 2м (вблизи), 1 = до 5м (аудитория)
-      FACE_MIN_CONFIDENCE: "0.5"
+      FACE_MIN_CONFIDENCE: "0.50"
       FACE_MODEL_SELECTION: "1"
+
+      TILE_DETECT_ENABLED: "true"
+      TILE_DETECT_COLS: "4"
+      TILE_DETECT_ROWS: "2"
+      TILE_DETECT_EVERY_N_FRAMES: "2"
+      TILE_DETECT_OVERLAP: "0.30"
+      TILE_DETECT_NMS_IOU: "0.40"
+      TILE_DETECT_MIN_FACE_PX: "20"
 
       FPS: "15"
       JPEG_QUALITY: "80"
-      JPEG_QUALITY_CROPS: "70"
+      JPEG_QUALITY_CROPS: "100"
       JPEG_QUALITY_STREAM: "80"
-      AUTO_PUBLISH_INTERVAL: "1.0"
+      TRACKER_ENABLED: "true"
+      TRACKER_IOU_THRESHOLD: "0.30"
+      TRACKER_MAX_AGE: "5"
+      TRACKER_REPUBLISH_INTERVAL: "30"
+      AUTO_PUBLISH_INTERVAL: "0.3"
       PUBLISH_MODE: "faces"
+      FACE_PAD_X_RATIO: "0.35"
       FACE_PAD_Y_RATIO: "0.35"
       FACE_TOP_EXTRA_RATIO: "0.60"
       FACE_BOTTOM_EXTRA_RATIO: "0.25"
