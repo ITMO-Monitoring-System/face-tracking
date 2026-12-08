@@ -63,6 +63,7 @@ class FaceDetector:
         self._tile_every_n_frames = max(1, tile_every_n_frames)
         self._frame_counter = 0
         self._last_detection_used_tiles = False
+        self.last_detection_stats: dict[str, int] = {}
 
         _mp_face = mp.solutions.face_detection
         self._detector = _mp_face.FaceDetection(
@@ -142,8 +143,15 @@ class FaceDetector:
 
     def detect(self, bgr: np.ndarray) -> List[FaceBox]:
         self._last_detection_used_tiles = False
+        self.last_detection_stats = {
+            "full_frame_frames": 1, "full_frame_faces": 0, "full_frame_empty_frames": 0,
+            "tile_frames": 0, "tile_only_frames": 0, "tile_empty_frames": 0,
+            "tile_candidates": 0, "tile_rejected_small": 0,
+        }
         # Always run full-frame detection
         full_faces = self._detect_single(bgr)
+        self.last_detection_stats["full_frame_faces"] = len(full_faces)
+        self.last_detection_stats["full_frame_empty_frames"] = int(not full_faces)
 
         if not self._tile_enabled:
             return full_faces
@@ -155,6 +163,7 @@ class FaceDetector:
 
         # Tiled detection for small faces
         self._last_detection_used_tiles = True
+        self.last_detection_stats["tile_frames"] = 1
         h_img, w_img = bgr.shape[:2]
         tiles = self._generate_tiles(h_img, w_img)
         tile_faces: List[FaceBox] = []
@@ -163,6 +172,7 @@ class FaceDetector:
             tile = bgr[y_off:y_off + th, x_off:x_off + tw]
             detected = self._detect_single(tile)
             for f in detected:
+                self.last_detection_stats["tile_candidates"] += 1
                 # Translate to full-frame coordinates
                 global_face = FaceBox(
                     x=f.x + x_off, y=f.y + y_off, w=f.w, h=f.h,
@@ -170,9 +180,14 @@ class FaceDetector:
                 # Skip very small detections (likely noise)
                 if global_face.w >= self._tile_min_face_px and global_face.h >= self._tile_min_face_px:
                     tile_faces.append(global_face)
+                else:
+                    self.last_detection_stats["tile_rejected_small"] += 1
 
         # Merge full-frame and tiled detections via NMS
         all_faces = full_faces + tile_faces
+        # A frame rescued by tiles had no full-frame detections at all.
+        self.last_detection_stats["tile_only_frames"] = int(not full_faces and bool(tile_faces))
+        self.last_detection_stats["tile_empty_frames"] = int(not all_faces)
         return self._nms(all_faces)
 
     @property

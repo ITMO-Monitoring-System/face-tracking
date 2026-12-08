@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import unittest
 from contextlib import asynccontextmanager
 from threading import Event
@@ -53,7 +54,9 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.face = FaceBox(6, 8, 24, 24)
         self.frame_ts = 100.0
-        self.enterContext(patch.object(main, "time", SimpleNamespace(time=lambda: self.frame_ts)))
+        self.enterContext(patch.object(main, "time", SimpleNamespace(
+            time=lambda: self.frame_ts, perf_counter=time.perf_counter,
+        )))
         self.enterContext(patch.multiple(
             main.settings,
             auto_publish_interval=0.0,
@@ -66,6 +69,7 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         self.detect = self.enterContext(patch.object(main.detector, "detect", return_value=[self.face]))
         self.near = self.enterContext(patch.object(main.detector, "detect_near", return_value=[]))
         self.enterContext(patch.object(main.detector, "_last_detection_used_tiles", False))
+        self.enterContext(patch.object(main.detector, "last_detection_stats", {}))
         self.publish = self.enterContext(patch.object(main.publisher, "publish_face_jpeg", new_callable=AsyncMock))
         self.enterContext(patch.object(
             main.publisher, "lecture_binding", return_value=SimpleNamespace(run_id="test-run"),
@@ -401,8 +405,96 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         faces, _ = main._detect_browser_faces(np.zeros((64, 64, 3), dtype=np.uint8), recent, 0)
         self.assertEqual(faces, [])
 
+    async def test_sender_stats_log_uses_the_bound_lecture_run_and_stream(self):
+        payload = {
+            "type": "camera_sender_stats", "schema_version": 1, "report_seq": 1,
+            "uptime_ms": 10_000, "selected_fps": 15,
+            "lecture_id": 777, "run_id": "client-run", "stream_id": "client-stream",
+            "scheduler": {"ticks": 150, "skipped_capture_busy": 3},
+            "capture": {"frames_sent": 147, "bytes_sent": 123456, "video_fps": 29.8},
+        }
+        async with self.connect() as first, self.connect() as second:
+            await first.frame()
+            await self.receive(first, "faces")
+            for socket in (first, second):
+                await socket.deliver({"type": "websocket.receive", "text": json.dumps(payload)})
+        reports = [call for call in self.log.call_args_list if call.args[0] == "camera_sender_stats"]
+        streams = [call.kwargs["stream_id"] for call in self.log.call_args_list if call.args[0] == "camera_stream_opened"]
+        self.assertEqual(len(reports), 2)
+        self.assertNotEqual(streams[0], streams[1])
+        for report, stream_id in zip(reports, streams):
+            self.assertEqual(report.args[1], "9")
+            self.assertEqual(report.kwargs["run_id"], "test-run")
+            self.assertEqual(report.kwargs["stream_id"], stream_id)
+            self.assertEqual(report.kwargs["browser"]["capture"]["frames_sent"], 147)
+            self.assertEqual(report.kwargs["browser"]["scheduler"]["ticks"], 150)
+        self.assertEqual(reports[0].kwargs["server"]["binary_messages_received"], 1)
+        self.assertEqual(reports[0].kwargs["server"]["frames_decoded"], 1)
+        self.assertEqual(reports[1].kwargs["server"]["binary_messages_received"], 0)
+
+    async def test_broken_and_empty_jpeg_are_counted_before_decode_and_do_not_close_socket(self):
+        async with self.connect() as socket:
+            for raw in (b"not-a-jpeg", b""):
+                await socket.deliver({"type": "websocket.receive", "bytes": raw})
+            await socket.frame()
+            await self.receive(socket, "faces")
+            await socket.deliver({"type": "websocket.receive", "text": json.dumps({
+                "type": "camera_sender_stats", "report_seq": 1,
+            })})
+        report, = [call.kwargs for call in self.log.call_args_list if call.args[0] == "camera_sender_stats"]
+        self.assertEqual(report["server"]["binary_messages_received"], 3)
+        self.assertEqual(report["server"]["decode_errors"], 2)
+        self.assertEqual(report["server"]["frames_decoded"], 1)
+        self.assertEqual(report["server"]["frames_received"], 1)  # Existing counter keeps its meaning.
+        self.assertGreaterEqual(report["server"]["decode_ms_total"], 0)
+        final, = [call.kwargs for call in self.log.call_args_list if call.args[0] == "camera_frame_counts"]
+        self.assertTrue(final["final_window"])
+        self.assertGreaterEqual(final["window_seconds"], 0)
+        self.assertEqual(final["binary_messages_received"], 3)
+        self.assertEqual(final["decode_errors"], 2)
+        self.assertEqual(final["run_id"], "test-run")
+
 
 class LocalDetectorTest(unittest.TestCase):
+    def test_tile_stats_separate_rescued_empty_frames_and_small_candidates(self):
+        image = np.zeros((64, 64, 3), dtype=np.uint8)
+        with patch.multiple(main.detector, _tile_enabled=True, _tile_cols=1, _tile_rows=1,
+                            _tile_every_n_frames=1, _frame_counter=0, _tile_min_face_px=20), \
+                patch.object(main.detector, "_detect_single", side_effect=[
+                    [], [FaceBox(0, 0, 10, 10), FaceBox(20, 20, 24, 24)], [], [],
+                ]):
+            rescued, empty = {}, {}
+            main._detect_browser_faces(image, [], 0, rescued)
+            main._detect_browser_faces(image, [], 0, empty)
+        self.assertEqual(rescued["full_frame_empty_frames"], 1)
+        self.assertEqual(rescued["tile_frames"], 1)
+        self.assertEqual(rescued["tile_only_frames"], 1)
+        self.assertEqual(rescued["tile_empty_frames"], 0)
+        self.assertEqual(rescued["tile_rejected_small"], 1)
+        self.assertEqual(empty["tile_only_frames"], 0)
+        self.assertEqual(empty["tile_empty_frames"], 1)
+        self.assertEqual(empty["tile_rejected_small"], 0)
+
+    def test_roi_stats_distinguish_tiles_no_recent_track_and_rejected_region(self):
+        image = np.zeros((64, 64, 3), dtype=np.uint8)
+        track = Track(1, FaceBox(8, 8, 24, 24), 100, 100)
+        with patch.object(main.detector, "detect", return_value=[]), \
+                patch.object(main.detector, "_last_detection_used_tiles", False), \
+                patch.object(main.detector, "last_detection_stats", {}), \
+                patch.object(main.detector, "detect_near", return_value=[]):
+            no_track, rejected, tiled = {}, {}, {}
+            main._detect_browser_faces(image, [], 0, no_track)
+            main._detect_browser_faces(image, [track], 0, rejected)
+            main.detector._last_detection_used_tiles = True
+            main._detect_browser_faces(image, [track], 0, tiled)
+        self.assertEqual(no_track["roi_skipped_no_recent_track"], 1)
+        self.assertEqual(no_track["roi_attempts"], 0)
+        self.assertEqual(rejected["roi_attempts"], 1)
+        self.assertEqual(rejected["roi_rejected"], 1)
+        self.assertEqual(rejected["roi_accepted"], 0)
+        self.assertEqual(tiled["roi_skipped_tiles"], 1)
+        self.assertEqual(tiled["roi_attempts"], 0)
+
     def test_recent_positions_are_snapshots_and_expire_at_500ms(self):
         tracker = IoUTracker()
         tracker.update([FaceBox(10, 20, 40, 30)], ts=100)

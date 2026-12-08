@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 import uuid
 from collections import deque
@@ -97,29 +98,49 @@ def _detect_faces(frame: np.ndarray) -> list[FaceBox]:
 
 
 def _detect_browser_faces(
-    frame: np.ndarray, recent_tracks: list[Track], roi_after_id: int,
+    frame: np.ndarray, recent_tracks: list[Track] | None, roi_after_id: int,
+    metrics: dict[str, int | float] | None = None,
 ) -> tuple[list[FaceBox], int]:
     # Keep full-frame, tile and local passes under the same lock, even on cancellation.
+    measured = metrics if metrics is not None else {}
     with _detector_lock:
-        faces = detector.detect(frame)
-        if detector.last_detection_used_tiles:
+        started = time.perf_counter()
+        try:
+            faces = detector.detect(frame)
+            measured.update(detector.last_detection_stats)
+            measured.update(roi_attempts=0, roi_accepted=0, roi_rejected=0,
+                            roi_skipped_tiles=0, roi_skipped_no_recent_track=0,
+                            roi_skipped_no_missing_track=0, roi_skipped_disabled=0)
+            if detector.last_detection_used_tiles:
+                measured["roi_skipped_tiles"] = 1
+                return faces, roi_after_id
+            if not recent_tracks:
+                measured["roi_skipped_disabled" if recent_tracks is None else "roi_skipped_no_recent_track"] = 1
+                return faces, roi_after_id
+            threshold = settings.tracker_iou_threshold
+            missing = [track for track in recent_tracks
+                       if not any(detector._iou(track.bbox, face) >= threshold for face in faces)]
+            missing.sort(key=lambda track: (track.id <= roi_after_id, track.id))
+            if not missing:
+                measured["roi_skipped_no_missing_track"] = 1
+            for track in missing[:2]:
+                roi_after_id = track.id
+                measured["roi_attempts"] += 1
+                measured["roi_rejected"] += 1
+                candidates = [face for face in detector.detect_near(frame, track.bbox)
+                              if detector._iou(track.bbox, face) >= threshold]
+                if len(candidates) != 1:
+                    continue
+                face = candidates[0]
+                owners = [old.id for old in recent_tracks if detector._iou(old.bbox, face) >= threshold]
+                if owners != [track.id] or any(detector._iou(other, face) >= threshold for other in faces):
+                    continue
+                faces.append(face)
+                measured["roi_accepted"] += 1
+                measured["roi_rejected"] -= 1
             return faces, roi_after_id
-        threshold = settings.tracker_iou_threshold
-        missing = [track for track in recent_tracks
-                   if not any(detector._iou(track.bbox, face) >= threshold for face in faces)]
-        missing.sort(key=lambda track: (track.id <= roi_after_id, track.id))
-        for track in missing[:2]:
-            roi_after_id = track.id
-            candidates = [face for face in detector.detect_near(frame, track.bbox)
-                          if detector._iou(track.bbox, face) >= threshold]
-            if len(candidates) != 1:
-                continue
-            face = candidates[0]
-            owners = [old.id for old in recent_tracks if detector._iou(old.bbox, face) >= threshold]
-            if owners != [track.id] or any(detector._iou(other, face) >= threshold for other in faces):
-                continue
-            faces.append(face)
-        return faces, roi_after_id
+        finally:
+            measured["detection_ms_total"] = (time.perf_counter() - started) * 1000
 
 
 # ──────────────────────────────────────────────
@@ -655,7 +676,35 @@ async def ws_stream(ws: WebSocket) -> None:
 
     stats = {"frames_received": 0, "bytes_received": 0, "frames_processed": 0,
              "frames_dropped": 0, "detect_passes": 0, "faces_detected": 0,
-             "frames_without_face": 0}
+             "frames_without_face": 0, "binary_messages_received": 0, "binary_bytes_received": 0,
+             "frames_decoded": 0, "decode_errors": 0, "decode_ms_total": 0.0, "decode_ms_max": 0.0,
+             "detection_ms_total": 0.0, "detection_ms_max": 0.0, "detection_cancelled": 0, "detection_errors": 0,
+             "full_frame_frames": 0, "full_frame_faces": 0, "full_frame_empty_frames": 0,
+             "tile_frames": 0, "tile_only_frames": 0, "tile_empty_frames": 0,
+             "tile_candidates": 0, "tile_rejected_small": 0,
+             "roi_attempts": 0, "roi_accepted": 0, "roi_rejected": 0,
+             "roi_skipped_tiles": 0, "roi_skipped_no_recent_track": 0,
+             "roi_skipped_no_missing_track": 0, "roi_skipped_disabled": 0}
+    totals = dict(stats)
+    stream_started = asyncio.get_running_loop().time()
+    window_started = stream_started
+
+    def count(**values: int | float) -> None:
+        for key, value in values.items():
+            for counters in (stats, totals):
+                counters[key] = max(counters[key], value) if key.endswith("_max") else counters[key] + value
+
+    def log_frame_counts(*, final: bool = False) -> None:
+        nonlocal window_started
+        now = asyncio.get_running_loop().time()
+        event("camera_frame_counts", lecture_id, run_id=binding.run_id, stream_id=stream_id,
+              window_seconds=round(now - window_started, 3), final_window=final,
+              stream_uptime_seconds=round(now - stream_started, 3),
+              frame_wh=[browser_frame.image.shape[1], browser_frame.image.shape[0]] if browser_frame is not None else None,
+              **stats)
+        if not final:
+            stats.update({key: 0 for key in stats})
+            window_started = now
 
     browser_frame: _BrowserFrame | None = None  # Latest decoded JPEG, replaced by receiver.
     last_started_sequence = 0
@@ -741,7 +790,6 @@ async def ws_stream(ws: WebSocket) -> None:
         """Process the latest JPEG and publish from its cached detections."""
         nonlocal last_started_sequence
         loop = asyncio.get_running_loop()
-        last_stats = loop.time()
         last_auto_publish = float("-inf")
         last_face_count = 0
         detection: _BrowserDetection | None = None
@@ -749,19 +797,13 @@ async def ws_stream(ws: WebSocket) -> None:
         while True:
             frame = browser_frame
             now = loop.time()
-            if now - last_stats >= 30:
-                frame_wh = [frame.image.shape[1], frame.image.shape[0]] if frame is not None else None
-                event("camera_frame_counts", lecture_id,
-                      stream_id=stream_id,
-                      window_seconds=round(now - last_stats, 2),
-                      frame_wh=frame_wh, **stats)
-                stats.update({key: 0 for key in stats})
-                last_stats = now
+            if now - window_started >= 30:
+                log_frame_counts()
 
             if frame is None or (frame.sequence == last_started_sequence and not manual_requests):
                 work_ready.clear()
                 try:
-                    await asyncio.wait_for(work_ready.wait(), timeout=30 - (now - last_stats))
+                    await asyncio.wait_for(work_ready.wait(), timeout=max(0.001, 30 - (now - window_started)))
                 except TimeoutError:
                     pass
                 continue
@@ -769,16 +811,23 @@ async def ws_stream(ws: WebSocket) -> None:
             fresh_frame = frame.sequence > last_started_sequence
             if detection is None or fresh_frame:
                 last_started_sequence = frame.sequence
-                recent = frame_tracker.recent_tracks(ts=frame.ts) if stream_tracker is not None else []
-                faces, roi_after_id = await asyncio.to_thread(
-                    _detect_browser_faces, frame.image, recent, roi_after_id,
-                )
+                recent = frame_tracker.recent_tracks(ts=frame.ts) if stream_tracker is not None else None
+                measured: dict[str, int | float] = {}
+                try:
+                    faces, roi_after_id = await asyncio.to_thread(
+                        _detect_browser_faces, frame.image, recent, roi_after_id, measured,
+                    )
+                except asyncio.CancelledError:
+                    count(detection_cancelled=1)
+                    raise
+                except Exception:
+                    count(**measured, detection_ms_max=measured.get("detection_ms_total", 0.0), detection_errors=1)
+                    raise
+                elapsed = measured.get("detection_ms_total", 0.0)
+                count(**measured, detection_ms_max=elapsed)
                 tracked_faces = frame_tracker.update(faces, ts=frame.ts)
                 detection = _BrowserDetection(frame, faces, tracked_faces)
-                stats["detect_passes"] += 1
-                stats["frames_processed"] += 1
-                stats["faces_detected"] += len(faces)
-                stats["frames_without_face"] += int(not faces)
+                count(detect_passes=1, frames_processed=1, faces_detected=len(faces), frames_without_face=int(not faces))
 
                 # Браузер рисует нормализованные рамки поверх собственного видео.
                 h_frame, w_frame = frame.image.shape[:2]
@@ -845,18 +894,27 @@ async def ws_stream(ws: WebSocket) -> None:
             ws_type = msg.get("type", "")
 
             # Binary message = JPEG frame from browser camera
-            if ws_type == "websocket.receive" and "bytes" in msg and msg["bytes"]:
+            if ws_type == "websocket.receive" and msg.get("bytes") is not None:
                 raw = msg["bytes"]
-                arr = np.frombuffer(raw, dtype=np.uint8)
-                decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                count(binary_messages_received=1, binary_bytes_received=len(raw))
+                decode_started = time.perf_counter()
+                try:
+                    arr = np.frombuffer(raw, dtype=np.uint8)
+                    decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                except cv2.error:
+                    decoded = None
+                elapsed = (time.perf_counter() - decode_started) * 1000
+                count(decode_ms_total=elapsed, decode_ms_max=elapsed)
                 if decoded is not None:
+                    count(frames_decoded=1)
                     previous_sequence = browser_frame.sequence if browser_frame is not None else 0
                     if previous_sequence > last_started_sequence:
-                        stats["frames_dropped"] += 1
+                        count(frames_dropped=1)
                     browser_frame = _BrowserFrame(decoded, time.time(), previous_sequence + 1)
-                    stats["frames_received"] += 1
-                    stats["bytes_received"] += len(raw)
+                    count(frames_received=1, bytes_received=len(raw))
                     work_ready.set()
+                else:
+                    count(decode_errors=1)
                 continue
 
             # Text message = JSON command
@@ -864,6 +922,25 @@ async def ws_stream(ws: WebSocket) -> None:
                 try:
                     payload = json.loads(msg["text"])
                 except json.JSONDecodeError:
+                    continue
+
+                if isinstance(payload, dict) and payload.get("type") == "camera_sender_stats":
+                    # Client telemetry stays nested; socket binding owns all identity fields.
+                    def numeric_fields(value):
+                        if not isinstance(value, dict):
+                            return {}
+                        return {key: number for key, number in list(value.items())[:48]
+                                if isinstance(key, str) and len(key) <= 64
+                                and (number is None or isinstance(number, bool)
+                                     or (type(number) in (int, float) and 0 <= number <= 1e16 and math.isfinite(number)))}
+                    browser = numeric_fields({key: payload.get(key) for key in
+                                              ("schema_version", "report_seq", "uptime_ms", "selected_fps")})
+                    browser["scheduler"] = numeric_fields(payload.get("scheduler"))
+                    browser["capture"] = numeric_fields(payload.get("capture"))
+                    event("camera_sender_stats", lecture_id, run_id=binding.run_id, stream_id=stream_id,
+                          browser=browser,
+                          server={"uptime_seconds": round(asyncio.get_running_loop().time() - stream_started, 3),
+                                  **totals})
                     continue
 
                 if isinstance(payload, dict) and payload.get("type") == "recognize_now":
@@ -890,10 +967,8 @@ async def ws_stream(ws: WebSocket) -> None:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        event("camera_frame_counts", lecture_id, stream_id=stream_id,
-              frame_wh=[browser_frame.image.shape[1], browser_frame.image.shape[0]] if browser_frame is not None else None,
-              **stats)
-        event("camera_stream_closed", lecture_id, stream_id=stream_id)
+        log_frame_counts(final=True)
+        event("camera_stream_closed", lecture_id, run_id=binding.run_id, stream_id=stream_id)
 
 
 def run() -> None:
