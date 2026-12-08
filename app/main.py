@@ -30,7 +30,7 @@ from .camera import CameraWorker
 from .config import settings
 from .detector import FaceBox, FaceDetector
 from .rabbitmq import FacePublisher
-from .tracker import IoUTracker, TrackedFace
+from .tracker import IoUTracker, Track, TrackedFace
 from .logging_utils import setup as setup_logging, event
 from .lecture_logging import control as control_lecture_archive
 
@@ -94,6 +94,32 @@ def _detect_faces(frame: np.ndarray) -> list[FaceBox]:
     # Отмена задачи WebSocket не прерывает уже запущенный вызов MediaPipe.
     with _detector_lock:
         return detector.detect(frame)
+
+
+def _detect_browser_faces(
+    frame: np.ndarray, recent_tracks: list[Track], roi_after_id: int,
+) -> tuple[list[FaceBox], int]:
+    # Keep full-frame, tile and local passes under the same lock, even on cancellation.
+    with _detector_lock:
+        faces = detector.detect(frame)
+        if detector.last_detection_used_tiles:
+            return faces, roi_after_id
+        threshold = settings.tracker_iou_threshold
+        missing = [track for track in recent_tracks
+                   if not any(detector._iou(track.bbox, face) >= threshold for face in faces)]
+        missing.sort(key=lambda track: (track.id <= roi_after_id, track.id))
+        for track in missing[:2]:
+            roi_after_id = track.id
+            candidates = [face for face in detector.detect_near(frame, track.bbox)
+                          if detector._iou(track.bbox, face) >= threshold]
+            if len(candidates) != 1:
+                continue
+            face = candidates[0]
+            owners = [old.id for old in recent_tracks if detector._iou(old.bbox, face) >= threshold]
+            if owners != [track.id] or any(detector._iou(other, face) >= threshold for other in faces):
+                continue
+            faces.append(face)
+        return faces, roi_after_id
 
 
 # ──────────────────────────────────────────────
@@ -610,13 +636,13 @@ async def ws_stream(ws: WebSocket) -> None:
     stream_id = uuid.uuid4().hex[:12]
     event("camera_stream_opened", lecture_id, stream_id=stream_id)
     publish_full_frame = settings.publish_mode == "frame"
-    stream_tracker = None
-    if settings.tracker_enabled and not publish_full_frame:
-        stream_tracker = IoUTracker(
-            iou_threshold=settings.tracker_iou_threshold,
-            republish_interval=settings.tracker_republish_interval,
-            max_age=settings.tracker_max_age,
-        )
+    frame_tracker = IoUTracker(
+        iou_threshold=settings.tracker_iou_threshold,
+        republish_interval=settings.tracker_republish_interval,
+        max_age=settings.tracker_max_age,
+    )
+    # Display IDs remain available when publication filtering is disabled.
+    stream_tracker = frame_tracker if settings.tracker_enabled and not publish_full_frame else None
 
     async def send(payload: dict) -> None:
         try:
@@ -719,6 +745,7 @@ async def ws_stream(ws: WebSocket) -> None:
         last_auto_publish = float("-inf")
         last_face_count = 0
         detection: _BrowserDetection | None = None
+        roi_after_id = 0
         while True:
             frame = browser_frame
             now = loop.time()
@@ -742,8 +769,11 @@ async def ws_stream(ws: WebSocket) -> None:
             fresh_frame = frame.sequence > last_started_sequence
             if detection is None or fresh_frame:
                 last_started_sequence = frame.sequence
-                faces = await asyncio.to_thread(_detect_faces, frame.image)
-                tracked_faces = stream_tracker.update(faces, ts=frame.ts) if stream_tracker is not None else []
+                recent = frame_tracker.recent_tracks(ts=frame.ts) if stream_tracker is not None else []
+                faces, roi_after_id = await asyncio.to_thread(
+                    _detect_browser_faces, frame.image, recent, roi_after_id,
+                )
+                tracked_faces = frame_tracker.update(faces, ts=frame.ts)
                 detection = _BrowserDetection(frame, faces, tracked_faces)
                 stats["detect_passes"] += 1
                 stats["frames_processed"] += 1
@@ -759,6 +789,12 @@ async def ws_stream(ws: WebSocket) -> None:
                         [round(f.x / w_frame, 4), round(f.y / h_frame, 4),
                          round(f.w / w_frame, 4), round(f.h / h_frame, 4)]
                         for f in faces
+                    ],
+                    "tracks": [
+                        {"id": tracked.track_id,
+                         "bbox": [round(tracked.face.x / w_frame, 4), round(tracked.face.y / h_frame, 4),
+                                  round(tracked.face.w / w_frame, 4), round(tracked.face.h / h_frame, 4)]}
+                        for tracked in tracked_faces
                     ],
                     "frame_wh": [w_frame, h_frame],
                 })

@@ -62,6 +62,7 @@ class FaceDetector:
         self._tile_min_face_px = tile_min_face_px
         self._tile_every_n_frames = max(1, tile_every_n_frames)
         self._frame_counter = 0
+        self._last_detection_used_tiles = False
 
         _mp_face = mp.solutions.face_detection
         self._detector = _mp_face.FaceDetection(
@@ -140,6 +141,7 @@ class FaceDetector:
         return tiles
 
     def detect(self, bgr: np.ndarray) -> List[FaceBox]:
+        self._last_detection_used_tiles = False
         # Always run full-frame detection
         full_faces = self._detect_single(bgr)
 
@@ -152,6 +154,7 @@ class FaceDetector:
             return full_faces
 
         # Tiled detection for small faces
+        self._last_detection_used_tiles = True
         h_img, w_img = bgr.shape[:2]
         tiles = self._generate_tiles(h_img, w_img)
         tile_faces: List[FaceBox] = []
@@ -171,6 +174,21 @@ class FaceDetector:
         # Merge full-frame and tiled detections via NMS
         all_faces = full_faces + tile_faces
         return self._nms(all_faces)
+
+    @property
+    def last_detection_used_tiles(self) -> bool:
+        return self._last_detection_used_tiles
+
+    def detect_near(self, bgr: np.ndarray, previous: FaceBox) -> List[FaceBox]:
+        """One MediaPipe pass on a 4x square in the current, original-size frame."""
+        h, w = bgr.shape[:2]
+        side = min(4 * max(previous.w, previous.h), w, h)
+        if side <= 0:
+            return []
+        x = max(0, min(previous.x + previous.w // 2 - side // 2, w - side))
+        y = max(0, min(previous.y + previous.h // 2 - side // 2, h - side))
+        return [FaceBox(face.x + x, face.y + y, face.w, face.h)
+                for face in self._detect_single(bgr[y:y + side, x:x + side])]
 
     @staticmethod
     def annotate(bgr: np.ndarray, faces: List[FaceBox]) -> np.ndarray:

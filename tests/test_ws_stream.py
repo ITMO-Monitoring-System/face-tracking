@@ -10,7 +10,8 @@ import cv2
 import numpy as np
 
 from app import main
-from app.detector import FaceBox
+from app.detector import FaceBox, FaceDetector
+from app.tracker import IoUTracker, Track
 
 
 class BrowserSocket:
@@ -63,6 +64,8 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
             tracker_max_age=5.0,
         ))
         self.detect = self.enterContext(patch.object(main.detector, "detect", return_value=[self.face]))
+        self.near = self.enterContext(patch.object(main.detector, "detect_near", return_value=[]))
+        self.enterContext(patch.object(main.detector, "_last_detection_used_tiles", False))
         self.publish = self.enterContext(patch.object(main.publisher, "publish_face_jpeg", new_callable=AsyncMock))
         self.enterContext(patch.object(
             main.publisher, "lecture_binding", return_value=SimpleNamespace(run_id="test-run"),
@@ -263,7 +266,8 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         self.detect.return_value = [self.face, FaceBox(36, 8, 24, 24)]
         async with self.connect() as socket:
             await socket.frame()
-            await self.receive(socket, "faces")
+            detected = await self.receive(socket, "faces")
+            self.assertEqual(len(detected["tracks"]), 2)
             result = await self.recognize(socket)
 
         self.assertEqual((result["published"], result["faces"], result["mode"]), (1, 2, "frame"))
@@ -277,7 +281,8 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(main.settings, "tracker_enabled", False))
         async with self.connect() as socket:
             await socket.frame()
-            await self.receive(socket, "faces")
+            detected = await self.receive(socket, "faces")
+            self.assertEqual(detected["tracks"], [{"id": 1, "bbox": detected["faces"][0]}])
             for _ in range(2):
                 self.assertEqual((await self.recognize(socket))["published"], 1)
 
@@ -289,12 +294,12 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
     async def test_disconnect_keeps_detector_serialized_until_worker_returns(self):
         first_started, release_first, second_entered = Event(), Event(), Event()
         second_worker_started = Event()
-        detect_faces = main._detect_faces
+        detect_faces = main._detect_browser_faces
 
-        def observed_worker(frame):
+        def observed_worker(frame, *args):
             if frame[0, 0, 0] == 20:
                 second_worker_started.set()
-            return detect_faces(frame)
+            return detect_faces(frame, *args)
 
         def detect(frame):
             if frame[0, 0, 0] == 10:
@@ -306,7 +311,7 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
             return [self.face]
 
         self.detect.side_effect = detect
-        self.enterContext(patch.object(main, "_detect_faces", side_effect=observed_worker))
+        self.enterContext(patch.object(main, "_detect_browser_faces", side_effect=observed_worker))
         try:
             async with self.connect() as first:
                 await first.frame(10)
@@ -319,3 +324,114 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
                 await self.receive(second, "faces")
         finally:
             release_first.set()
+
+    async def test_tracks_only_describe_current_detections_and_empty_frame_cannot_publish(self):
+        self.detect.side_effect = [[self.face], [], [FaceBox(8, 8, 24, 24)]]
+        async with self.connect() as socket:
+            await socket.frame()
+            first = await self.receive(socket, "faces")
+            self.assertEqual(first["tracks"], [{"id": 1, "bbox": first["faces"][0]}])
+            self.frame_ts = 100.1
+            await socket.frame()
+            missed = await self.receive(socket, "faces")
+            self.assertEqual((missed["faces"], missed["tracks"]), ([], []))
+            self.assertEqual((await self.recognize(socket))["published"], 0)
+            self.frame_ts = 100.2
+            await socket.frame()
+            moved = await self.receive(socket, "faces")
+            self.assertEqual(moved["tracks"], [{"id": 1, "bbox": moved["faces"][0]}])
+            self.assertNotEqual(first["faces"], moved["faces"])
+        self.publish.assert_not_awaited()
+
+    async def test_local_recovery_keeps_id_and_publishes_crop_from_fresh_frame(self):
+        moved = FaceBox(9, 8, 24, 24)
+        self.detect.side_effect = [[self.face], []]
+        self.near.return_value = [moved]
+        async with self.connect() as socket:
+            await socket.frame(10)
+            await self.receive(socket, "faces")
+            self.frame_ts = 100.2
+            await socket.frame(180)
+            recovered = await self.receive(socket, "faces")
+            self.assertEqual(recovered["tracks"], [{"id": 1, "bbox": [0.1406, 0.125, 0.375, 0.375]}])
+            self.assertEqual((await self.recognize(socket))["published"], 1)
+            await self.recognize(socket)  # Cached result: no additional MediaPipe work.
+        self.near.assert_called_once()
+        metadata, = self.published_metadata()
+        self.assertEqual((metadata["frame_sequence"], metadata["original_bbox"]), (2, [9, 8, 24, 24]))
+        jpeg = np.frombuffer(self.publish.await_args.args[1], dtype=np.uint8)
+        self.assertAlmostEqual(int(cv2.imdecode(jpeg, cv2.IMREAD_COLOR)[0, 0, 0]), 180, delta=2)
+
+    async def test_local_rechecks_are_limited_and_rotate_across_missed_tracks(self):
+        boxes = [FaceBox(x, 8, 8, 8) for x in (4, 24, 44)]
+        self.detect.side_effect = [boxes, [], [], []]
+        async with self.connect() as socket:
+            for timestamp in (100, 100.1, 100.2, 100.3):
+                self.frame_ts = timestamp
+                await socket.frame()
+                await self.receive(socket, "faces")
+        self.assertEqual([call.args[1] for call in self.near.call_args_list],
+                         [boxes[0], boxes[1], boxes[2], boxes[0], boxes[1], boxes[2]])
+
+    async def test_local_search_skips_tile_frames_and_positions_older_than_500ms(self):
+        def detect(frame):
+            main.detector._last_detection_used_tiles = frame[0, 0, 0] == 20
+            return [self.face] if frame[0, 0, 0] == 10 else []
+        self.detect.side_effect = detect
+        async with self.connect() as socket:
+            for timestamp, shade in [(100, 10), (100.05, 10), (100.1, 20), (100.551, 30)]:
+                self.frame_ts = timestamp
+                await socket.frame(shade)
+                await self.receive(socket, "faces")
+        self.near.assert_not_called()
+
+    async def test_local_search_rejects_multiple_candidates_or_multiple_possible_owners(self):
+        self.detect.side_effect = [[self.face], []]
+        self.near.return_value = [self.face, FaceBox(8, 8, 24, 24)]
+        async with self.connect() as socket:
+            for timestamp in (100, 100.1):
+                self.frame_ts = timestamp
+                await socket.frame()
+                result = await self.receive(socket, "faces")
+            self.assertEqual(result["tracks"], [])
+        self.detect.side_effect = None
+        self.detect.return_value = []
+        self.near.return_value = [self.face]
+        recent = [Track(i, box, 100, 100) for i, box in enumerate([self.face, FaceBox(8, 8, 24, 24)], 1)]
+        faces, _ = main._detect_browser_faces(np.zeros((64, 64, 3), dtype=np.uint8), recent, 0)
+        self.assertEqual(faces, [])
+
+
+class LocalDetectorTest(unittest.TestCase):
+    def test_recent_positions_are_snapshots_and_expire_at_500ms(self):
+        tracker = IoUTracker()
+        tracker.update([FaceBox(10, 20, 40, 30)], ts=100)
+        snapshot, = tracker.recent_tracks(ts=100.5)
+        snapshot.last_seen_ts = 200
+        self.assertEqual(tracker.recent_tracks(ts=100.501), [])
+        self.assertEqual(tracker.recent_tracks(ts=99.9), [])
+
+    def test_roi_uses_4x_square_and_returns_full_frame_coordinates(self):
+        detector = FaceDetector.__new__(FaceDetector)
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        with patch.object(detector, "_detect_single", return_value=[FaceBox(70, 65, 40, 30)]) as detect:
+            faces = detector.detect_near(image, FaceBox(100, 100, 40, 30))
+            self.assertEqual(detect.call_args.args[0].shape, (160, 160, 3))
+            self.assertEqual(faces, [FaceBox(110, 100, 40, 30)])
+            detector.detect_near(image, FaceBox(1890, 1060, 30, 20))
+            self.assertEqual(detect.call_args.args[0].shape, (120, 120, 3))
+
+    def test_4x2_every_second_frame_needs_at_most_six_mediapipe_calls_on_average(self):
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        recent = [Track(i, FaceBox(i * 100, 100, 40, 30), 100, 100) for i in (1, 2)]
+        with patch.multiple(main.detector, _tile_enabled=True, _tile_cols=4, _tile_rows=2,
+                            _tile_every_n_frames=2, _frame_counter=0), \
+                patch.object(main.detector, "_detect_single", return_value=[]) as detect:
+            cursor = 0
+            calls_per_frame = []
+            for _ in range(4):
+                before = detect.call_count
+                _, cursor = main._detect_browser_faces(image, recent, cursor)
+                calls_per_frame.append(detect.call_count - before)
+        self.assertEqual(calls_per_frame, [3, 9, 3, 9])
+        self.assertEqual(sum(calls_per_frame) / len(calls_per_frame), 6)

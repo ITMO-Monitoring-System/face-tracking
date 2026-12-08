@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 from typing import List, Tuple
 
@@ -130,6 +130,13 @@ class IoUTracker:
 
     def _can_publish(self, track: Track, now: float) -> bool:
         return track.last_published_ts <= 0.0 or now - track.last_published_ts >= self._republish
+
+    def recent_tracks(self, ts: float | None = None, max_age: float = 0.5) -> List[Track]:
+        """Snapshot recent positions without refreshing observation/publication times."""
+        now = float(ts) if ts is not None else time.time()
+        with self._lock:
+            return [replace(track) for track in self._tracks.values()
+                    if 0 <= now - track.last_seen_ts <= min(max_age, self._max_age)]
 
     def can_publish(self, track_id: int, ts: float | None = None) -> bool:
         """Проверить интервал с учётом публикаций после последнего update()."""
