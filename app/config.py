@@ -1,4 +1,5 @@
 import json
+import math
 import os
 
 
@@ -10,6 +11,25 @@ try:
         _camera_sources_parsed = []
 except Exception:
     _camera_sources_parsed = []
+
+
+def parse_far_detect_regions(raw: str) -> list[tuple[float, float, float, float]]:
+    try:
+        regions = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("FAR_DETECT_REGIONS must be a JSON list") from exc
+    if not isinstance(regions, list) or len(regions) > 2:
+        raise ValueError("FAR_DETECT_REGIONS accepts at most two regions")
+    result = []
+    for region in regions:
+        if (not isinstance(region, list) or len(region) != 4 or
+                any(type(value) not in (int, float) or not math.isfinite(value) for value in region)):
+            raise ValueError("FAR_DETECT_REGIONS needs finite [x,y,w,h] values")
+        x, y, w, h = region
+        if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > 1 or y + h > 1:
+            raise ValueError("FAR_DETECT_REGIONS must fit inside the normalized frame")
+        result.append(tuple(float(value) for value in region))
+    return result
 
 
 class Settings:
@@ -70,6 +90,8 @@ class Settings:
     tile_detect_min_face_px: int = int(os.getenv("TILE_DETECT_MIN_FACE_PX", "20"))
     # Тайлинг запускается только раз в N кадров (1 = каждый кадр, 3 = каждый 3-й)
     tile_detect_every_n_frames: int = int(os.getenv("TILE_DETECT_EVERY_N_FRAMES", "3"))
+    # Experimental; keep disabled until a labelled classroom clip validates it.
+    far_detect_regions = parse_far_detect_regions(os.getenv("FAR_DETECT_REGIONS", "[]"))
     # Ограничение FPS захвата камеры (0 = без ограничений)
     camera_target_fps: int = int(os.getenv("CAMERA_TARGET_FPS", "0"))
 

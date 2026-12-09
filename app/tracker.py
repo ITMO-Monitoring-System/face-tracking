@@ -44,6 +44,10 @@ class Track:
     last_seen_ts: float
     last_published_ts: float = 0.0
     miss_count: int = 0
+    first_published_ts: float | None = None
+    successful_publications: int = 0
+    last_published_sequence: int | None = None
+    publishing: bool = False
 
 
 @dataclass
@@ -128,8 +132,40 @@ class IoUTracker:
 
         return results
 
-    def _can_publish(self, track: Track, now: float) -> bool:
-        return track.last_published_ts <= 0.0 or now - track.last_published_ts >= self._republish
+    def _can_publish(self, track: Track, now: float, frame_sequence: int | None = None) -> bool:
+        if track.publishing or (frame_sequence is not None and frame_sequence == track.last_published_sequence):
+            return False
+        if track.first_published_ts is None:
+            return True
+        if (track.last_published_sequence is not None and
+                track.successful_publications < 3 and now - track.first_published_ts < 2.0):
+            return now - track.last_published_ts >= 0.5
+        return now - track.last_published_ts >= self._republish
+
+    def is_first_attempt(self, track_id: int) -> bool:
+        with self._lock:
+            track = self._tracks.get(track_id)
+            return track is not None and track.first_published_ts is None
+
+    def is_early(self, track_id: int, ts: float) -> bool:
+        with self._lock:
+            track = self._tracks.get(track_id)
+            return track is not None and (track.first_published_ts is None or
+                (track.successful_publications < 3 and ts - track.first_published_ts < 2.0))
+
+    def begin_attempt(self, track_id: int, frame_sequence: int, ts: float) -> bool:
+        with self._lock:
+            track = self._tracks.get(track_id)
+            if track is None or not self._can_publish(track, ts, frame_sequence):
+                return False
+            track.publishing = True
+            return True
+
+    def release_attempt(self, track_id: int) -> None:
+        with self._lock:
+            track = self._tracks.get(track_id)
+            if track is not None:
+                track.publishing = False
 
     def recent_tracks(self, ts: float | None = None, max_age: float = 0.5) -> List[Track]:
         """Snapshot recent positions without refreshing observation/publication times."""
@@ -138,14 +174,14 @@ class IoUTracker:
             return [replace(track) for track in self._tracks.values()
                     if 0 <= now - track.last_seen_ts <= min(max_age, self._max_age)]
 
-    def can_publish(self, track_id: int, ts: float | None = None) -> bool:
+    def can_publish(self, track_id: int, ts: float | None = None, frame_sequence: int | None = None) -> bool:
         """Проверить интервал с учётом публикаций после последнего update()."""
         now = float(ts) if ts is not None else time.time()
         with self._lock:
             track = self._tracks.get(track_id)
-            return track is not None and self._can_publish(track, now)
+            return track is not None and self._can_publish(track, now, frame_sequence)
 
-    def mark_published(self, track_ids: List[int], ts: float | None = None) -> None:
+    def mark_published(self, track_ids: List[int], ts: float | None = None, frame_sequence: int | None = None) -> None:
         """Отметить треки как успешно опубликованные — чтобы не публиковать их повторно до republish_interval."""
         if not track_ids:
             return
@@ -154,7 +190,14 @@ class IoUTracker:
             for tid in track_ids:
                 tr = self._tracks.get(tid)
                 if tr is not None:
+                    if frame_sequence is not None and tr.last_published_sequence == frame_sequence:
+                        continue
+                    if tr.first_published_ts is None:
+                        tr.first_published_ts = now
                     tr.last_published_ts = now
+                    tr.last_published_sequence = frame_sequence
+                    tr.successful_publications += 1
+                    tr.publishing = False
 
     def reset(self) -> None:
         with self._lock:

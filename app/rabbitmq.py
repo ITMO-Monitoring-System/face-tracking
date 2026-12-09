@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import aio_pika
+from pamqp.commands import Basic
 
 # По умолчанию используем бинарный формат (raw JPEG в body, метаданные в headers).
 # Старый JSON+base64 формат можно вернуть через BINARY_AMQP=0 — он остаётся как fallback.
@@ -54,7 +55,7 @@ class FacePublisher:
         except Exception as exc:
             event("rabbit_connection_failed", error_type=type(exc).__name__)
             raise RuntimeError("rabbit_connection_failed") from None
-        self._channel = await self._conn.channel()
+        self._channel = await self._conn.channel(publisher_confirms=True, on_return_raises=True)
         await self._channel.set_qos(prefetch_count=50)
 
         self._exchange = await self._channel.declare_exchange(
@@ -164,7 +165,7 @@ class FacePublisher:
         if run_id is not None and binding.run_id != run_id:
             raise RuntimeError("lecture_run_changed")
 
-        request_id = str(uuid.uuid4())
+        request_id = (metadata or {}).get("request_id") or str(uuid.uuid4())
         log_fields = {key: metadata[key] for key in
                       ("type", "camera_source", "frame_wh", "crop_wh", "idx", "track_id",
                        "stream_id", "frame_sequence")
@@ -195,7 +196,9 @@ class FacePublisher:
                 delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
             )
             try:
-                await self._exchange.publish(msg, routing_key=binding.routing_key)
+                confirmation = await self._exchange.publish(msg, routing_key=binding.routing_key, mandatory=True)
+                if not isinstance(confirmation, Basic.Ack):
+                    raise RuntimeError("crop_unconfirmed")
                 event("crop_published", lecture_id, request_id=request_id, bytes=len(jpeg_bytes),
                       outcome="queued", run_id=binding.run_id, **log_fields)
             except Exception as exc:
@@ -221,7 +224,9 @@ class FacePublisher:
             delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
         )
         try:
-            await self._exchange.publish(msg, routing_key=binding.routing_key)
+            confirmation = await self._exchange.publish(msg, routing_key=binding.routing_key, mandatory=True)
+            if not isinstance(confirmation, Basic.Ack):
+                raise RuntimeError("crop_unconfirmed")
             event("crop_published", lecture_id, request_id=request_id, bytes=len(jpeg_bytes),
                   outcome="queued", **log_fields)
         except Exception as exc:

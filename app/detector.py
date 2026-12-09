@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import List
 
@@ -51,6 +52,7 @@ class FaceDetector:
         tile_nms_iou: float = 0.4,
         tile_min_face_px: int = 20,
         tile_every_n_frames: int = 1,
+        far_regions: list[tuple[float, float, float, float]] | None = None,
     ):
         self._min_confidence = float(min_confidence)
         self._model_selection = int(model_selection)
@@ -61,9 +63,10 @@ class FaceDetector:
         self._tile_nms_iou = tile_nms_iou
         self._tile_min_face_px = tile_min_face_px
         self._tile_every_n_frames = max(1, tile_every_n_frames)
+        self._far_regions = tuple(far_regions or ())
         self._frame_counter = 0
         self._last_detection_used_tiles = False
-        self.last_detection_stats: dict[str, int] = {}
+        self.last_detection_stats: dict[str, int | float] = {}
 
         _mp_face = mp.solutions.face_detection
         self._detector = _mp_face.FaceDetection(
@@ -146,7 +149,10 @@ class FaceDetector:
         self.last_detection_stats = {
             "full_frame_frames": 1, "full_frame_faces": 0, "full_frame_empty_frames": 0,
             "tile_frames": 0, "tile_only_frames": 0, "tile_empty_frames": 0,
-            "tile_candidates": 0, "tile_rejected_small": 0,
+            "tile_candidates": 0, "tile_rejected_small": 0, "model_passes": 1,
+            "far_region_frames": 0, "far_region_passes": 0, "far_region_candidates": 0,
+            "far_region_faces": 0, "far_region_0_faces": 0, "far_region_1_faces": 0,
+            "far_region_ms_total": 0.0,
         }
         # Always run full-frame detection
         full_faces = self._detect_single(bgr)
@@ -154,12 +160,12 @@ class FaceDetector:
         self.last_detection_stats["full_frame_empty_frames"] = int(not full_faces)
 
         if not self._tile_enabled:
-            return full_faces
+            return self._detect_far(bgr, full_faces)
 
         # Tiled detection only every N frames to reduce CPU load
         self._frame_counter += 1
         if self._frame_counter % self._tile_every_n_frames != 0:
-            return full_faces
+            return self._detect_far(bgr, full_faces)
 
         # Tiled detection for small faces
         self._last_detection_used_tiles = True
@@ -171,6 +177,7 @@ class FaceDetector:
         for x_off, y_off, tw, th in tiles:
             tile = bgr[y_off:y_off + th, x_off:x_off + tw]
             detected = self._detect_single(tile)
+            self.last_detection_stats["model_passes"] += 1
             for f in detected:
                 self.last_detection_stats["tile_candidates"] += 1
                 # Translate to full-frame coordinates
@@ -189,6 +196,30 @@ class FaceDetector:
         self.last_detection_stats["tile_only_frames"] = int(not full_faces and bool(tile_faces))
         self.last_detection_stats["tile_empty_frames"] = int(not all_faces)
         return self._nms(all_faces)
+
+    def _detect_far(self, bgr: np.ndarray, full_faces: List[FaceBox]) -> List[FaceBox]:
+        if not self._far_regions:
+            return full_faces
+        started = time.perf_counter()
+        h_img, w_img = bgr.shape[:2]
+        found = []
+        self.last_detection_stats["far_region_frames"] = 1
+        for index, (rx, ry, rw, rh) in enumerate(self._far_regions):
+            x, y = int(rx * w_img), int(ry * h_img)
+            x2, y2 = min(w_img, int((rx + rw) * w_img)), min(h_img, int((ry + rh) * h_img))
+            if x2 <= x or y2 <= y:
+                continue
+            candidates = self._detect_single(bgr[y:y2, x:x2])
+            self.last_detection_stats["model_passes"] += 1
+            self.last_detection_stats["far_region_passes"] += 1
+            self.last_detection_stats["far_region_candidates"] += len(candidates)
+            accepted = [FaceBox(face.x + x, face.y + y, face.w, face.h) for face in candidates
+                        if face.w >= self._tile_min_face_px and face.h >= self._tile_min_face_px]
+            self.last_detection_stats[f"far_region_{index}_faces"] = len(accepted)
+            found.extend(accepted)
+        self.last_detection_stats["far_region_faces"] = len(found)
+        self.last_detection_stats["far_region_ms_total"] = (time.perf_counter() - started) * 1000
+        return self._nms(full_faces + found)
 
     @property
     def last_detection_used_tiles(self) -> bool:

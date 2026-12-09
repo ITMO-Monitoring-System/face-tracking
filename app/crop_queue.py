@@ -1,0 +1,254 @@
+"""Bounded per-socket crop work; encoding and broker waits never own the detector."""
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from collections import OrderedDict, deque
+from weakref import WeakSet
+from dataclasses import dataclass
+from typing import Callable
+
+import numpy as np
+
+
+class EarlyAttemptBudget:
+    """One event-loop-owned sliding window shared by every socket in a run."""
+    def __init__(self, limit=15, clock=time.monotonic):
+        self.limit, self.clock = limit, clock
+        self.attempts = deque()
+        self.queues = WeakSet()
+
+    def delay(self, first=False):
+        if not first:
+            for queue in self.queues:
+                if queue.closed:
+                    continue
+                queue._expire_pending()
+                if any(queue.tracker.is_first_attempt(tid) for tid in queue.pending):
+                    return 0.01
+                active = queue.active
+                if active and not active.attempt_started and queue.tracker.is_first_attempt(active.track_id):
+                    return 0.01
+        now = self.clock()
+        while self.attempts and now - self.attempts[0] >= 1.0:
+            self.attempts.popleft()
+        return max(0, 1.0 - (now - self.attempts[0])) if len(self.attempts) >= self.limit else 0
+
+    def take(self, first=False):
+        if self.delay(first=first) > 0:
+            return False
+        self.attempts.append(self.clock())
+        return True
+
+
+@dataclass
+class CropWork:
+    pixels: np.ndarray
+    metadata: dict
+    track_id: int
+    sequence: int
+    created: float
+    manual: bool
+    done: asyncio.Future
+    attempt_started: bool = False
+
+
+class CropQueue:
+    def __init__(self, *, lecture_id, run_id, publisher, tracker, encode: Callable,
+                 max_pending=64, max_bytes=16 * 1024 * 1024, max_age=1.0,
+                 publish_timeout=1.0, budget=None, clock=time.time):
+        self.lecture_id, self.run_id = lecture_id, run_id
+        self.publisher, self.tracker, self.encode = publisher, tracker, encode
+        self.budget = budget if budget is not None else EarlyAttemptBudget()
+        self.clock = clock
+        self.max_pending, self.max_bytes, self.max_age = max_pending, max_bytes, max_age
+        self.publish_timeout = publish_timeout
+        self.pending: OrderedDict[int, CropWork] = OrderedDict()
+        self.history: OrderedDict[tuple[int, int], CropWork] = OrderedDict()
+        self.active: CropWork | None = None
+        self.active_bytes = 0
+        self.bytes_pending = 0
+        self.closed = False
+        self.ready = asyncio.Event()
+        self.stats = dict(replaced=0, expired=0, rejected_limit=0, confirmed=0, failed=0, publish_timeouts=0)
+        self.budget.queues.add(self)
+        self.worker = asyncio.create_task(self._run())
+
+    def current(self):
+        binding = self.publisher.lecture_binding(self.lecture_id)
+        return binding is not None and binding.run_id == self.run_id
+
+    def _finished(self, status):
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(status)
+        return future
+
+    def submit(self, pixels, metadata, *, track_id, sequence, manual=False):
+        if self.closed or not self.current():
+            return self._finished("closed" if self.closed else "run_changed")
+        # Reclaim stale automatic crops before deduplication, manual promotion,
+        # or capacity checks; they must never reject a fresh attempt.
+        self._expire_pending()
+        key = (track_id, sequence)
+        existing = self.history.get(key)
+        if existing:
+            existing.manual |= manual
+            return existing.done
+        old = self.pending.get(track_id)
+        if old is not None and (old.manual or sequence <= old.sequence):
+            return self._finished("protected")
+        size = pixels.nbytes
+        total = self.bytes_pending - (old.pixels.nbytes if old else 0) + size
+        if (old is None and len(self.pending) >= self.max_pending) or total + self.active_bytes > self.max_bytes:
+            self.stats["rejected_limit"] += 1
+            return self._finished("limit")
+        if old:
+            self.stats["replaced"] += 1
+            self._resolve(old, "replaced")
+        # Only crop pixels are owned by this queue, never a view of a Full HD frame.
+        work = CropWork(pixels.copy(), {**metadata, "request_id": str(uuid.uuid4())}, track_id, sequence,
+                        time.monotonic(), manual, asyncio.get_running_loop().create_future())
+        self.pending[track_id] = work  # OrderedDict replacement retains FIFO position.
+        self.bytes_pending = total
+        self.history[key] = work
+        self._trim()
+        self.ready.set()
+        return work.done
+
+    def _expire_pending(self):
+        now = time.monotonic()
+        for track_id, work in list(self.pending.items()):
+            if work.manual or now - work.created < self.max_age:
+                continue
+            del self.pending[track_id]
+            self.bytes_pending -= work.pixels.nbytes
+            self.stats["expired"] += 1
+            self._resolve(work, "expired")
+
+    def _trim(self):
+        # Completed entries retain only a small result future for same-frame deduplication.
+        for key, work in list(self.history.items()):
+            if len(self.history) <= 256:
+                break
+            if work.done.done():
+                del self.history[key]
+
+    def _resolve(self, work, status):
+        if not work.done.done():
+            work.done.set_result(status)
+        work.pixels = np.empty((0,), dtype=np.uint8)
+        # A missing confirm does not tell us whether RabbitMQ queued the crop.
+        # Keep the timed-out result so a manual request cannot resend that frame under a new ID.
+        if status not in {"confirmed", "publish_timeout"}:
+            self.history.pop((work.track_id, work.sequence), None)
+
+    async def _run(self):
+        try:
+            while not self.closed:
+                self._expire_pending()
+                if not self.pending:
+                    self.ready.clear()
+                    await self.ready.wait()
+                    continue
+                # New people get the first available group slots before retries.
+                first = next((tid for tid in self.pending if self.tracker.is_first_attempt(tid)), None)
+                track_id = first if first is not None else next(iter(self.pending))
+                delay = self.budget.delay(first=self.tracker.is_first_attempt(track_id)) if self.tracker.is_early(track_id, self.clock()) else 0
+                if delay > 0:
+                    self.ready.clear()
+                    try:
+                        await asyncio.wait_for(self.ready.wait(), timeout=delay)
+                    except TimeoutError:
+                        pass
+                    continue
+                work = self.pending.pop(track_id, None)
+                if work is None:  # Shared budget inspection may expire this candidate.
+                    continue
+                self.bytes_pending -= work.pixels.nbytes
+                self.active = work
+                self.active_bytes = work.pixels.nbytes
+                try:
+                    if not work.manual and time.monotonic() - work.created > self.max_age:
+                        self.stats["expired"] += 1
+                        self._resolve(work, "expired")
+                        continue
+                    if not self.current():
+                        self._resolve(work, "run_changed")
+                        continue
+                    jpeg = await asyncio.to_thread(self.encode, work.pixels)
+                    work.pixels = np.empty((0,), dtype=np.uint8)
+                    self.active_bytes = len(jpeg)
+                    if self.closed:
+                        self._resolve(work, "closed")
+                        continue
+                    if self.bytes_pending + self.active_bytes > self.max_bytes:
+                        self.stats["rejected_limit"] += 1
+                        self._resolve(work, "limit")
+                        continue
+                    if not self.current():
+                        self._resolve(work, "run_changed")
+                        continue
+                    if not work.manual and time.monotonic() - work.created > self.max_age:
+                        self.stats["expired"] += 1
+                        self._resolve(work, "expired")
+                        continue
+                    if not self.tracker.begin_attempt(work.track_id, work.sequence, self.clock()):
+                        self._resolve(work, "skipped_by_tracker")
+                        continue
+                    if self.tracker.is_early(work.track_id, self.clock()) and not self.budget.take(first=self.tracker.is_first_attempt(work.track_id)):
+                        self._resolve(work, "rate_limited")
+                        continue
+                    work.attempt_started = True
+                    try:
+                        async with asyncio.timeout(self.publish_timeout):
+                            await self.publisher.publish_face_jpeg(
+                                self.lecture_id, jpeg, metadata=work.metadata, run_id=self.run_id,
+                            )
+                    except TimeoutError:
+                        self.stats["failed"] += 1
+                        self.stats["publish_timeouts"] += 1
+                        self._resolve(work, "publish_timeout")
+                        continue
+                    self.tracker.mark_published([work.track_id], ts=self.clock(), frame_sequence=work.sequence)
+                    self.stats["confirmed"] += 1
+                    self._resolve(work, "confirmed")
+                except asyncio.CancelledError:
+                    self._resolve(work, "cancelled")
+                    raise
+                except Exception:
+                    self.stats["failed"] += 1
+                    self._resolve(work, "publish_failed")
+                finally:
+                    self.tracker.release_attempt(work.track_id)
+                    self.active = None
+                    self.active_bytes = 0
+        finally:
+            for work in self.pending.values():
+                self._resolve(work, "closed")
+            self.pending.clear()
+            self.bytes_pending = 0
+
+    def telemetry(self):
+        self._expire_pending()
+        return {**self.stats, "pending": len(self.pending), "bytes_pending": self.bytes_pending,
+                "publishing": int(self.active is not None), "active_bytes": self.active_bytes,
+                "bytes_total": self.bytes_pending + self.active_bytes,
+                "oldest_age_ms": max((time.monotonic() - work.created for work in self.pending.values()),
+                                     default=0) * 1000}
+
+    async def close(self, grace=0.5):
+        if self.worker.done():
+            await asyncio.gather(self.worker, return_exceptions=True)
+            return
+        self.closed = True
+        for work in self.pending.values():
+            self._resolve(work, "closed")
+        self.pending.clear()
+        self.bytes_pending = 0
+        self.ready.set()
+        try:
+            await asyncio.wait_for(asyncio.shield(self.worker), timeout=grace)
+        except TimeoutError:
+            self.worker.cancel()
+            await asyncio.gather(self.worker, return_exceptions=True)

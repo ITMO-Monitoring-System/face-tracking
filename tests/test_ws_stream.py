@@ -11,6 +11,7 @@ import cv2
 import numpy as np
 
 from app import main
+from app.crop_queue import CropQueue, EarlyAttemptBudget
 from app.detector import FaceBox, FaceDetector
 from app.tracker import IoUTracker, Track
 
@@ -52,6 +53,7 @@ class BrowserSocket:
 
 class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        main._early_budgets.clear()
         self.face = FaceBox(6, 8, 24, 24)
         self.frame_ts = 100.0
         self.enterContext(patch.object(main, "time", SimpleNamespace(
@@ -113,8 +115,7 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
 
             self.assertEqual((await self.recognize(socket))["published"], 1)
             skipped = await self.recognize(socket)
-            self.assertEqual(skipped["published"], 0)
-            self.assertTrue(skipped["skipped_by_tracker"])
+            self.assertEqual(skipped["published"], 1)  # Same confirmed work, no second send.
 
         self.detect.assert_called_once()
         self.publish.assert_awaited_once()
@@ -244,7 +245,7 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
             await self.receive(socket, "faces")
             self.assertEqual((await self.recognize(socket))["published"], 1)
             remaining = await self.recognize(socket)
-            self.assertEqual((remaining["published"], remaining["faces"]), (0, 1))
+            self.assertEqual((remaining["published"], remaining["faces"]), (1, 1))
             self.assertNotIn("skipped_by_tracker", remaining)
 
         metadata, = self.published_metadata()
@@ -259,8 +260,8 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
             await self.receive(socket, "faces")
             await socket.recognize()
             self.assertEqual((await self.receive(socket, "error"))["error"], "publish_failed")
-            self.assertEqual((await self.recognize(socket))["published"], 1)
-            self.assertTrue((await self.recognize(socket))["skipped_by_tracker"])
+            self.assertEqual((await self.recognize(socket))["published"], 2)
+            self.assertEqual((await self.recognize(socket))["published"], 2)
 
         self.assertEqual([m["track_id"] for m in self.published_metadata()], [1, 2, 2])
         self.detect.assert_called_once()
@@ -454,6 +455,374 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(final["decode_errors"], 2)
         self.assertEqual(final["run_id"], "test-run")
 
+    async def test_input_sequence_counts_broken_jpeg_between_valid_frames_and_resets(self):
+        async with self.connect() as socket:
+            await socket.frame()
+            self.assertEqual((await self.receive(socket, "faces"))["input_sequence"], 1)
+            await socket.deliver({"type": "websocket.receive", "bytes": b"broken"})
+            await socket.frame()
+            self.assertEqual((await self.receive(socket, "faces"))["input_sequence"], 3)
+            self.assertEqual((await self.recognize(socket))["published"], 1)
+        self.assertEqual(self.published_metadata()[0]["frame_sequence"], 2)
+        async with self.connect() as socket:
+            await socket.frame()
+            self.assertEqual((await self.receive(socket, "faces"))["input_sequence"], 1)
+
+    async def test_next_faces_arrives_while_broker_is_blocked(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        async def blocked(*args, **kwargs):
+            started.set()
+            await release.wait()
+        self.publish.side_effect = blocked
+        async with self.connect() as socket:
+            await socket.frame()
+            await self.receive(socket, "faces")
+            await socket.recognize()
+            await asyncio.wait_for(started.wait(), 1)
+            await socket.frame(20)
+            self.assertEqual((await self.receive(socket, "faces"))["input_sequence"], 2)
+            self.assertFalse(release.is_set())
+            release.set()
+            self.assertEqual((await self.receive(socket, "recognize_result"))["data"]["published"], 1)
+
+    async def test_socket_close_cancels_stalled_work_within_grace(self):
+        started = asyncio.Event()
+        async def blocked(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+        self.publish.side_effect = blocked
+        async with self.connect() as socket:
+            await socket.frame()
+            await self.receive(socket, "faces")
+            await socket.recognize()
+            await asyncio.wait_for(started.wait(), 1)
+            queue, = main._crop_queues[("9", "test-run")]
+        self.assertTrue(queue.closed)
+        self.assertTrue(queue.worker.done())
+        self.assertFalse(main._crop_queues)
+
+    async def test_three_early_frames_then_thirty_seconds_and_same_frame_manual_dedup(self):
+        async with self.connect() as socket:
+            for timestamp in (100.0, 100.5, 101.0):
+                self.frame_ts = timestamp
+                await socket.frame()
+                await self.receive(socket, "faces")
+                self.assertEqual((await self.recognize(socket))["published"], 1)
+                self.assertEqual((await self.recognize(socket))["published"], 1)
+            self.frame_ts = 101.5
+            await socket.frame()
+            await self.receive(socket, "faces")
+            self.assertEqual((await self.recognize(socket))["published"], 0)
+            self.frame_ts = 131.0
+            await socket.frame()
+            await self.receive(socket, "faces")
+            self.assertEqual((await self.recognize(socket))["published"], 1)
+        metadata = self.published_metadata()
+        self.assertEqual([m["frame_sequence"] for m in metadata], [1, 2, 3, 5])
+        self.assertEqual(len({m["request_id"] for m in metadata}), 4)
+
+    async def test_failed_first_attempt_does_not_consume_success_or_hold_track(self):
+        self.publish.side_effect = [RuntimeError("outage"), None, None, None]
+        async with self.connect() as socket:
+            await socket.frame()
+            await self.receive(socket, "faces")
+            await socket.recognize()
+            self.assertEqual((await self.receive(socket, "error"))["error"], "publish_failed")
+            self.assertEqual((await self.recognize(socket))["published"], 1)
+            for timestamp in (100.49, 100.5, 101.0, 101.5):
+                self.frame_ts = timestamp
+                await socket.frame()
+                await self.receive(socket, "faces")
+                published = (await self.recognize(socket))["published"]
+                self.assertEqual(published, int(timestamp in (100.5, 101.0)))
+        self.assertEqual(self.publish.await_count, 4)
+        budget = main._early_budgets[("9", "test-run")]
+        self.assertEqual(len(budget.attempts), 4)  # Failure also spent a group slot.
+
+    async def test_auto_early_attempts_do_not_wait_for_normal_auto_interval(self):
+        self.enterContext(patch.object(main.settings, "auto_publish_interval", 10.0))
+        async with self.connect() as socket:
+            for timestamp in (100, 100.5, 101):
+                self.frame_ts = timestamp
+                await socket.frame()
+                await self.receive(socket, "faces")
+                result = await self.receive(socket, "auto_publish")
+                self.assertEqual(result["data"]["published"], 1)
+        self.assertEqual(self.publish.await_count, 3)
+
+    async def test_end_waits_for_started_publish_and_refuses_new_streams(self):
+        started, release = asyncio.Event(), asyncio.Event()
+        async def blocked(*args, **kwargs):
+            started.set()
+            await release.wait()
+        self.publish.side_effect = blocked
+        async def delete(*args, **kwargs):
+            self.assertTrue(release.is_set())
+            queue, = main._crop_queues[("9", "test-run")]
+            self.assertTrue(queue.worker.done())
+            return True
+        self.enterContext(patch.object(main.publisher, "end_lecture", side_effect=delete))
+        self.enterContext(patch.object(main, "control_lecture_archive", new_callable=AsyncMock, return_value=None))
+        async with self.connect() as socket:
+            await socket.frame()
+            await self.receive(socket, "faces")
+            await socket.recognize()
+            await started.wait()
+            ending = asyncio.create_task(main._end_lecture("9", main.LectureEndRequest(run_id="test-run")))
+            await asyncio.sleep(.01)
+            async with self.connect() as refused:
+                self.assertEqual((await self.receive(refused, "error"))["error"], "lecture_not_started")
+            release.set()
+            self.assertTrue((await ending)["deleted"])
+            self.assertEqual((await self.receive(socket, "recognize_result"))["data"]["published"], 1)
+        self.assertFalse(main._ending_runs)
+
+
+class CropQueueTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.release, self.started = asyncio.Event(), asyncio.Event()
+        self.binding = SimpleNamespace(run_id="r1")
+        self.tracker = IoUTracker()
+        self.tracker.update([FaceBox(x * 3, 0, 2, 2) for x in range(70)])
+        async def publish(*args, **kwargs):
+            self.started.set()
+            await self.release.wait()
+        self.publisher = SimpleNamespace(lecture_binding=lambda _: self.binding,
+                                         publish_face_jpeg=AsyncMock(side_effect=publish))
+        self.queue = CropQueue(lecture_id="9", run_id="r1", publisher=self.publisher,
+                               tracker=self.tracker, encode=lambda pixels: pixels.tobytes())
+        self.addAsyncCleanup(self.queue.close)
+        self.pixels = np.zeros((2, 2, 3), dtype=np.uint8)
+
+    def submit(self, track, sequence, **kwargs):
+        return self.queue.submit(self.pixels, {"frame_sequence": sequence},
+                                 track_id=track, sequence=sequence, **kwargs)
+
+    async def test_pending_replacement_keeps_order_and_copies_pixels(self):
+        active = self.submit(1, 1)
+        await self.started.wait()
+        old = self.submit(2, 1)
+        self.submit(3, 1)
+        latest = self.submit(2, 2)
+        self.assertEqual(await old, "replaced")
+        self.assertEqual(list(self.queue.pending), [2, 3])
+        self.assertFalse(np.shares_memory(self.queue.pending[2].pixels, self.pixels))
+        self.assertEqual(self.queue.stats["replaced"], 1)
+        self.release.set()
+        self.assertEqual(await active, "confirmed")
+        self.assertEqual(await latest, "confirmed")
+
+    async def test_limits_expiry_and_manual_protection(self):
+        self.submit(1, 1)
+        await self.started.wait()
+        self.queue.max_pending = 1
+        protected = self.submit(2, 1, manual=True)
+        self.assertEqual(await self.submit(2, 2), "protected")
+        self.assertEqual(await self.submit(3, 1), "limit")
+        self.queue.max_bytes = self.pixels.nbytes - 1
+        self.assertEqual(await self.submit(2, 2, manual=True), "protected")
+        self.queue.max_pending = 64
+        self.assertEqual(await self.submit(3, 1), "limit")
+        self.queue.max_bytes = 16 * 1024 * 1024
+        expired = self.submit(3, 1)
+        self.queue.pending[3].created -= 2
+        self.release.set()
+        self.assertEqual(await protected, "confirmed")
+        self.assertEqual(await expired, "expired")
+        self.assertEqual(self.queue.stats["expired"], 1)
+
+    async def test_manual_joins_active_same_frame_and_run_change_discards_pending(self):
+        first = self.submit(1, 1)
+        await self.started.wait()
+        self.assertIs(self.submit(1, 1, manual=True), first)
+        pending = self.submit(2, 1)
+        self.binding = SimpleNamespace(run_id="r2")
+        self.release.set()
+        self.assertEqual(await first, "confirmed")
+        self.assertEqual(await pending, "run_changed")
+        self.publisher.publish_face_jpeg.assert_awaited_once()
+
+    async def test_close_resolves_all_waiters_and_refuses_new_work(self):
+        active = self.submit(1, 1)
+        await self.started.wait()
+        pending = self.submit(2, 1, manual=True)
+        await self.queue.close(grace=0.01)
+        self.assertEqual(await active, "cancelled")
+        self.assertEqual(await pending, "closed")
+        self.assertEqual(await self.submit(3, 1), "closed")
+
+    async def test_run_budget_prioritizes_first_crops_and_is_shared_between_sockets(self):
+        now = [0.0]
+        budget = EarlyAttemptBudget(clock=lambda: now[0])
+        for _ in range(15):
+            self.assertTrue(budget.take())
+        self.assertFalse(budget.take())
+        self.queue.budget = budget
+        self.queue.clock = lambda: 100.5
+        self.tracker.mark_published([1], ts=100, frame_sequence=1)
+        retry = self.submit(1, 2)
+        first = self.submit(2, 1, manual=True)
+        await asyncio.sleep(0.01)
+        self.publisher.publish_face_jpeg.assert_not_awaited()
+        now[0] = 1.0
+        self.queue.ready.set()
+        await self.started.wait()
+        self.release.set()
+        self.assertEqual(await first, "confirmed")
+        self.assertEqual(await retry, "confirmed")
+        self.assertEqual([call.kwargs["metadata"]["frame_sequence"]
+                          for call in self.publisher.publish_face_jpeg.await_args_list], [1, 2])
+        other = CropQueue(lecture_id="9", run_id="r1", publisher=self.publisher,
+                          tracker=self.tracker, encode=lambda pixels: b"jpeg", budget=budget)
+        self.addAsyncCleanup(other.close)
+        self.assertIs(other.budget, self.queue.budget)
+        self.assertEqual(len(budget.attempts), 2)
+
+    async def test_active_attempt_is_reserved_until_confirm_or_error(self):
+        done = self.submit(1, 1)
+        await self.started.wait()
+        self.assertFalse(self.tracker.can_publish(1))
+        self.assertEqual(self.tracker.recent_tracks()[0].successful_publications, 0)
+        self.release.set()
+        self.assertEqual(await done, "confirmed")
+        self.assertEqual(self.tracker.recent_tracks()[0].successful_publications, 1)
+
+    async def test_first_crop_has_priority_over_retry_on_another_socket(self):
+        budget = self.queue.budget
+        self.queue.clock = lambda: 100.5
+        self.tracker.mark_published([1], ts=100, frame_sequence=1)
+        retry = self.submit(1, 2)
+        other_tracker = IoUTracker()
+        other_tracker.update([FaceBox(0, 0, 2, 2)])
+        other = CropQueue(lecture_id="9", run_id="r1", publisher=self.publisher,
+                          tracker=other_tracker, encode=lambda pixels: b"jpeg", budget=budget,
+                          clock=lambda: 100.5)
+        self.addAsyncCleanup(other.close)
+        first = other.submit(self.pixels, {"frame_sequence": 1}, track_id=1, sequence=1)
+        await self.started.wait()
+        self.release.set()
+        self.assertEqual(await first, "confirmed")
+        self.assertEqual(await retry, "confirmed")
+        self.assertEqual([call.kwargs["metadata"]["frame_sequence"]
+                          for call in self.publisher.publish_face_jpeg.await_args_list], [1, 2])
+
+    async def test_automatic_work_expiring_during_encoding_is_not_published(self):
+        def encode(pixels):
+            self.queue.active.created -= 2
+            return b"jpeg"
+        self.queue.encode = encode
+        done = self.submit(1, 1)
+        self.assertEqual(await done, "expired")
+        self.publisher.publish_face_jpeg.assert_not_awaited()
+
+    async def test_close_during_encoding_does_not_start_a_publication(self):
+        entered, release = Event(), Event()
+        def encode(pixels):
+            entered.set()
+            release.wait(2)
+            return b"jpeg"
+        self.queue.encode = encode
+        done = self.submit(1, 1)
+        self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+        closing = asyncio.create_task(self.queue.close())
+        await asyncio.sleep(.01)
+        release.set()
+        await closing
+        self.assertEqual(await done, "closed")
+        self.publisher.publish_face_jpeg.assert_not_awaited()
+
+    async def test_expired_pending_crop_releases_count_and_bytes_before_admission(self):
+        active = self.submit(1, 1)
+        await self.started.wait()
+        self.queue.max_pending = 1
+        self.queue.max_bytes = self.queue.active_bytes + self.pixels.nbytes
+        stale = self.submit(2, 1)
+        self.queue.pending[2].created -= 2
+        fresh = self.submit(3, 1)
+        self.assertEqual(await asyncio.wait_for(asyncio.shield(stale), .1), "expired")
+        self.assertFalse(fresh.done())
+        self.assertEqual(list(self.queue.pending), [3])
+        self.assertEqual(self.queue.bytes_pending, self.pixels.nbytes)
+        self.assertEqual(self.queue.stats["rejected_limit"], 0)
+        self.assertEqual(self.queue.stats["expired"], 1)
+        self.release.set()
+        self.assertEqual(await active, "confirmed")
+        self.assertEqual(await fresh, "confirmed")
+
+    async def test_expired_auto_crop_is_not_promoted_to_a_protected_manual_job(self):
+        self.submit(1, 1)
+        await self.started.wait()
+        stale = self.submit(2, 1)
+        self.queue.pending[2].created -= 2
+        fresh = self.submit(2, 1, manual=True)
+        self.assertIsNot(fresh, stale)
+        self.assertEqual(await stale, "expired")
+        self.assertTrue(self.queue.pending[2].manual)
+        self.queue.pending[2].created -= 2
+        self.queue.max_pending = 1
+        self.assertEqual(await self.submit(3, 1), "limit")
+        self.assertFalse(fresh.done())  # A manual waiter is exempt from automatic expiry.
+        self.release.set()
+        self.assertEqual(await fresh, "confirmed")
+
+    async def test_expiry_runs_before_the_exhausted_run_budget_wait(self):
+        self.queue.budget = EarlyAttemptBudget(clock=lambda: 0)
+        for _ in range(15):
+            self.queue.budget.take()
+        stale = self.submit(2, 1)
+        self.queue.pending[2].created -= 2
+        self.assertEqual(await asyncio.wait_for(asyncio.shield(stale), .1), "expired")
+        self.assertEqual(self.queue.bytes_pending, 0)
+        self.publisher.publish_face_jpeg.assert_not_awaited()
+
+    async def test_expired_first_crop_on_another_socket_does_not_delay_a_retry(self):
+        other = CropQueue(lecture_id="9", run_id="r1", publisher=self.publisher,
+                          tracker=self.tracker, encode=lambda pixels: b"jpeg", budget=self.queue.budget)
+        self.addAsyncCleanup(other.close)
+        stale = other.submit(self.pixels, {}, track_id=2, sequence=1)
+        other.pending[2].created -= 2
+        self.assertEqual(self.queue.budget.delay(first=False), 0)
+        self.assertEqual(await stale, "expired")
+
+    async def test_candidate_expiring_during_budget_inspection_does_not_stop_worker(self):
+        self.tracker.mark_published([1], ts=100, frame_sequence=1)
+        self.queue.clock = lambda: 100.5
+        stale = self.submit(1, 2)
+        def delay(first=False):
+            self.queue.pending[1].created -= 2
+            self.queue._expire_pending()
+            return 0
+        with patch.object(self.queue.budget, "delay", side_effect=delay):
+            self.assertEqual(await asyncio.wait_for(asyncio.shield(stale), .1), "expired")
+            await asyncio.sleep(0)
+        self.assertFalse(self.queue.worker.done())
+        self.publisher.publish_face_jpeg.assert_not_awaited()
+
+    async def test_publish_timeout_releases_worker_and_track_for_next_frame(self):
+        self.queue.publish_timeout = .05
+        cancelled = asyncio.Event()
+
+        async def publish(*args, metadata, **kwargs):
+            if metadata["frame_sequence"] == 1:
+                self.started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+        self.publisher.publish_face_jpeg.side_effect = publish
+        first = self.submit(1, 1, manual=True)
+        await self.started.wait()
+        latest = self.submit(1, 2)
+        self.assertEqual(await asyncio.wait_for(asyncio.shield(first), .5), "publish_timeout")
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(await asyncio.wait_for(asyncio.shield(latest), .5), "confirmed")
+        self.assertIs(self.submit(1, 1, manual=True), first)
+        self.assertEqual(self.tracker.recent_tracks()[0].successful_publications, 1)
+        self.assertEqual(self.queue.stats["publish_timeouts"], 1)
+        self.assertEqual(self.queue.active_bytes, 0)
+        self.assertEqual(self.publisher.publish_face_jpeg.await_count, 2)
+
 
 class LocalDetectorTest(unittest.TestCase):
     def test_tile_stats_separate_rescued_empty_frames_and_small_candidates(self):
@@ -527,3 +896,45 @@ class LocalDetectorTest(unittest.TestCase):
                 calls_per_frame.append(detect.call_count - before)
         self.assertEqual(calls_per_frame, [3, 9, 3, 9])
         self.assertEqual(sum(calls_per_frame) / len(calls_per_frame), 6)
+
+
+class FarRegionsTest(unittest.TestCase):
+    def test_regions_validate_count_finite_values_size_and_boundaries(self):
+        from app.config import parse_far_detect_regions
+        self.assertEqual(parse_far_detect_regions("[]"), [])
+        self.assertEqual(parse_far_detect_regions("[[0,0,1,1]]"), [(0., 0., 1., 1.)])
+        for raw in ('{}', 'null', '[[0,0,1,1]]'[:-1], '[[0,0,0,1]]',
+                    '[[0,0,2,1]]', '[[-0.1,0,0.2,1]]', '[[0,0,NaN,1]]',
+                    '[[true,0,1,1]]', '[[0,0,1,1],[0,0,1,1],[0,0,1,1]]'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                parse_far_detect_regions(raw)
+
+    def test_regions_translate_deduplicate_and_skip_full_grid_frames(self):
+        image = np.zeros((100, 200, 3), dtype=np.uint8)
+        with patch.multiple(main.detector, _tile_enabled=True, _tile_cols=1, _tile_rows=1,
+                            _tile_every_n_frames=2, _frame_counter=0,
+                            _far_regions=((.25, .2, .5, .5),)), \
+                patch.object(main.detector, "_detect_single", side_effect=[
+                    [FaceBox(60, 30, 20, 20)], [FaceBox(10, 10, 20, 20)],
+                    [], [FaceBox(30, 30, 20, 20)],
+                ]) as detect:
+            faces, _ = main._detect_browser_faces(image, [], 0)
+            self.assertEqual(faces, [FaceBox(60, 30, 20, 20)])
+            self.assertEqual(detect.call_args.args[0].shape, (50, 100, 3))
+            self.assertEqual(main.detector.last_detection_stats["far_region_0_faces"], 1)
+            faces, _ = main._detect_browser_faces(image, [], 0)
+            self.assertEqual(faces, [FaceBox(30, 30, 20, 20)])
+            self.assertEqual(main.detector.last_detection_stats["far_region_passes"], 0)
+            self.assertEqual(detect.call_count, 4)
+
+    def test_empty_regions_preserve_call_schedule_and_six_frame_experiment(self):
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        for cadence, regions, expected in (
+                (2, (), 60), (1, (), 108),
+                (6, ((.1, .1, .4, .3), (.5, .1, .4, .3)), 48)):
+            with patch.multiple(main.detector, _tile_enabled=True, _tile_cols=4, _tile_rows=2,
+                                _tile_every_n_frames=cadence, _frame_counter=0, _far_regions=regions), \
+                    patch.object(main.detector, "_detect_single", return_value=[]) as detect:
+                for _ in range(12):
+                    main._detect_browser_faces(image, [], 0)
+                self.assertEqual(detect.call_count, expected)

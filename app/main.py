@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
+from .crop_queue import CropQueue, EarlyAttemptBudget
 from .camera import CameraWorker
 from .config import settings
 from .detector import FaceBox, FaceDetector
@@ -64,6 +65,7 @@ detector = FaceDetector(
     tile_nms_iou=settings.tile_detect_nms_iou,
     tile_min_face_px=settings.tile_detect_min_face_px,
     tile_every_n_frames=settings.tile_detect_every_n_frames,
+    far_regions=settings.far_detect_regions,
 )
 
 camera = CameraWorker(
@@ -89,6 +91,9 @@ tracker = IoUTracker(
 )
 
 _detector_lock = Lock()
+_crop_queues: dict[tuple[str, str], set[CropQueue]] = {}
+_early_budgets: dict[tuple[str, str], EarlyAttemptBudget] = {}
+_ending_runs: set[tuple[str, str]] = set()
 
 
 def _detect_faces(frame: np.ndarray) -> list[FaceBox]:
@@ -126,6 +131,7 @@ def _detect_browser_faces(
             for track in missing[:2]:
                 roi_after_id = track.id
                 measured["roi_attempts"] += 1
+                measured["model_passes"] = measured.get("model_passes", 0) + 1
                 measured["roi_rejected"] += 1
                 candidates = [face for face in detector.detect_near(frame, track.bbox)
                               if detector._iou(track.bbox, face) >= threshold]
@@ -500,7 +506,13 @@ async def end_lecture(
 
 
 async def _end_lecture(lecture_id: str, req: LectureEndRequest) -> dict:
+    binding = None
     try:
+        binding = publisher.lecture_binding(lecture_id)
+        if binding is not None and (req.run_id is None or req.run_id == binding.run_id):
+            _ending_runs.add((lecture_id, binding.run_id))
+            queues = list(_crop_queues.get((lecture_id, binding.run_id), ()))
+            await asyncio.gather(*(queue.close() for queue in queues))
         deleted = await publisher.end_lecture(
             lecture_id, if_unused=req.if_unused, if_empty=req.if_empty, run_id=req.run_id,
         )
@@ -513,6 +525,11 @@ async def _end_lecture(lecture_id: str, req: LectureEndRequest) -> dict:
         except Exception as archive_error:
             event("lecture_archive_stop_failed", lecture_id, error_type=type(archive_error).__name__)
         raise HTTPException(status_code=502, detail="lecture_stop_failed") from e
+    finally:
+        if binding is not None:
+            _ending_runs.discard((lecture_id, binding.run_id))
+    if binding is not None:
+        _early_budgets.pop((lecture_id, binding.run_id), None)
     event("lecture_stopped", lecture_id, deleted=deleted)
     try:
         archive = await control_lecture_archive(settings.lecture_logging_socket, "stop", lecture_id)
@@ -628,6 +645,7 @@ class _BrowserFrame:
     image: np.ndarray
     ts: float
     sequence: int
+    input_sequence: int
 
 
 @dataclass(frozen=True)
@@ -649,7 +667,7 @@ async def ws_stream(ws: WebSocket) -> None:
 
     binding = publisher.lecture_binding(lecture_id)
     requested_run = ws.query_params.get("run_id")
-    if binding is None or (requested_run is not None and binding.run_id != requested_run):
+    if binding is None or (lecture_id, binding.run_id) in _ending_runs or (requested_run is not None and binding.run_id != requested_run):
         await ws.send_text(json.dumps({"type": "error", "error": "lecture_not_started", "lecture_id": lecture_id}))
         await ws.close(code=1008)
         return
@@ -665,9 +683,27 @@ async def ws_stream(ws: WebSocket) -> None:
     # Display IDs remain available when publication filtering is disabled.
     stream_tracker = frame_tracker if settings.tracker_enabled and not publish_full_frame else None
 
+    crop_queue = CropQueue(
+        lecture_id=lecture_id, run_id=binding.run_id, publisher=publisher, tracker=frame_tracker,
+        encode=lambda pixels: camera.encode_jpeg(pixels, settings.jpeg_quality_crops),
+        budget=_early_budgets.setdefault((lecture_id, binding.run_id), EarlyAttemptBudget()),
+        clock=lambda: time.time(),
+    ) if stream_tracker is not None else None
+    queue_key = (lecture_id, binding.run_id)
+    if crop_queue is not None:
+        _crop_queues.setdefault(queue_key, set()).add(crop_queue)
+    replies: set[asyncio.Task] = set()
+    send_lock = asyncio.Lock()
+
+    def reply_finished(task):
+        replies.discard(task)
+        if not task.cancelled():
+            task.exception()  # A socket may disconnect while a publication completes.
+
     async def send(payload: dict) -> None:
         try:
-            await ws.send_text(json.dumps(payload))
+            async with send_lock:
+                await ws.send_text(json.dumps(payload))
         except RuntimeError as error:
             # Older ASGI servers report a send racing with close as RuntimeError.
             if str(error).startswith("Unexpected ASGI message 'websocket.send', after sending 'websocket.close'"):
@@ -684,15 +720,19 @@ async def ws_stream(ws: WebSocket) -> None:
              "tile_candidates": 0, "tile_rejected_small": 0,
              "roi_attempts": 0, "roi_accepted": 0, "roi_rejected": 0,
              "roi_skipped_tiles": 0, "roi_skipped_no_recent_track": 0,
-             "roi_skipped_no_missing_track": 0, "roi_skipped_disabled": 0}
+             "roi_skipped_no_missing_track": 0, "roi_skipped_disabled": 0,
+             "model_passes": 0, "far_region_frames": 0, "far_region_passes": 0,
+             "far_region_candidates": 0, "far_region_faces": 0, "far_region_0_faces": 0,
+             "far_region_1_faces": 0, "far_region_ms_total": 0.0}
     totals = dict(stats)
     stream_started = asyncio.get_running_loop().time()
     window_started = stream_started
+    detection_durations: deque[float] = deque(maxlen=1024)
 
     def count(**values: int | float) -> None:
         for key, value in values.items():
             for counters in (stats, totals):
-                counters[key] = max(counters[key], value) if key.endswith("_max") else counters[key] + value
+                counters[key] = max(counters.get(key, 0), value) if key.endswith("_max") else counters.get(key, 0) + value
 
     def log_frame_counts(*, final: bool = False) -> None:
         nonlocal window_started
@@ -701,8 +741,11 @@ async def ws_stream(ws: WebSocket) -> None:
               window_seconds=round(now - window_started, 3), final_window=final,
               stream_uptime_seconds=round(now - stream_started, 3),
               frame_wh=[browser_frame.image.shape[1], browser_frame.image.shape[0]] if browser_frame is not None else None,
-              **stats)
+              detection_ms_p95=sorted(detection_durations)[math.ceil(len(detection_durations) * .95) - 1]
+                  if detection_durations else None,
+              crop_queue=crop_queue.telemetry() if crop_queue else None, **stats)
         if not final:
+            detection_durations.clear()
             stats.update({key: 0 for key in stats})
             window_started = now
 
@@ -786,6 +829,60 @@ async def ws_stream(ws: WebSocket) -> None:
             published += 1
         return {**result, "published": published, "faces": len(candidates), "mode": "faces"}
 
+    def queue_crops(detection: _BrowserDetection, manual: bool):
+        frame = detection.frame
+        h_frame, w_frame = frame.image.shape[:2]
+        futures = []
+        for tracked in detection.tracked_faces:
+            key = (tracked.track_id, frame.sequence)
+            if key not in crop_queue.history and not stream_tracker.can_publish(tracked.track_id, ts=time.time(), frame_sequence=frame.sequence):
+                continue
+            crops = detector.crop_faces(
+                frame.image, [tracked.face], pad_x_ratio=settings.face_pad_x_ratio,
+                pad_y_ratio=settings.face_pad_y_ratio, top_extra_ratio=settings.face_top_extra_ratio,
+                bottom_extra_ratio=settings.face_bottom_extra_ratio, make_square=settings.face_crop_make_square,
+            )
+            if not crops:
+                continue
+            fc = crops[0]
+            h_crop, w_crop = fc.image.shape[:2]
+            metadata = {
+                "ts": frame.ts, "camera_source": "browser", "stream_id": stream_id,
+                "frame_sequence": frame.sequence, "lecture_id": lecture_id, "run_id": binding.run_id,
+                "frame_wh": [w_frame, h_frame], "track_id": tracked.track_id,
+                "type": "face_head_crop", "idx": len(futures), "bbox": [0, 0, w_crop, h_crop],
+                "face_bbox": [fc.face_in_crop.x, fc.face_in_crop.y, fc.face_in_crop.w, fc.face_in_crop.h],
+                "original_bbox": [fc.face.x, fc.face.y, fc.face.w, fc.face.h],
+                "crop_bbox": [fc.crop_box.x, fc.crop_box.y, fc.crop_box.w, fc.crop_box.h],
+                "crop_wh": [w_crop, h_crop],
+            }
+            futures.append(crop_queue.submit(fc.image, metadata, track_id=tracked.track_id,
+                                             sequence=frame.sequence, manual=manual))
+        result = {"published": 0, "faces": len(futures), "ts": frame.ts,
+                  "lecture_id": lecture_id, "mode": "faces"}
+        if not futures and detection.faces:
+            result["skipped_by_tracker"] = True
+        return result, futures
+
+    async def reply_to_crops(result, futures, auto_due, manual_replies):
+        try:
+            statuses = await asyncio.wait_for(
+                asyncio.gather(*(asyncio.shield(future) for future in futures)), timeout=2.0,
+            )
+            result = {**result, "published": statuses.count("confirmed")}
+            if any(status != "confirmed" for status in statuses):
+                result["statuses"] = statuses
+            error = "publish_failed" if "publish_failed" in statuses else None
+        except TimeoutError:
+            result = {**result, "published": sum(f.done() and f.result() == "confirmed" for f in futures),
+                      "status": "timeout", "pending": sum(not f.done() for f in futures)}
+            error = None
+        if auto_due:
+            await send({"type": "auto_publish", "data": result})
+        for _ in range(manual_replies):
+            await send({"type": "error", "error": error, "data": result} if error else
+                       {"type": "recognize_result", "data": result})
+
     async def processor() -> None:
         """Process the latest JPEG and publish from its cached detections."""
         nonlocal last_started_sequence
@@ -808,6 +905,7 @@ async def ws_stream(ws: WebSocket) -> None:
                     pass
                 continue
 
+            frame_started = loop.time()
             fresh_frame = frame.sequence > last_started_sequence
             if detection is None or fresh_frame:
                 last_started_sequence = frame.sequence
@@ -824,6 +922,7 @@ async def ws_stream(ws: WebSocket) -> None:
                     count(**measured, detection_ms_max=measured.get("detection_ms_total", 0.0), detection_errors=1)
                     raise
                 elapsed = measured.get("detection_ms_total", 0.0)
+                detection_durations.append(elapsed)
                 count(**measured, detection_ms_max=elapsed)
                 tracked_faces = frame_tracker.update(faces, ts=frame.ts)
                 detection = _BrowserDetection(frame, faces, tracked_faces)
@@ -833,6 +932,7 @@ async def ws_stream(ws: WebSocket) -> None:
                 h_frame, w_frame = frame.image.shape[:2]
                 await send({
                     "type": "faces",
+                    "input_sequence": frame.input_sequence,
                     "ts": frame.ts,
                     "faces": [
                         [round(f.x / w_frame, 4), round(f.y / h_frame, 4),
@@ -852,12 +952,28 @@ async def ws_stream(ws: WebSocket) -> None:
             current_time = loop.time()
             interval = settings.auto_publish_interval
             time_since_last = current_time - last_auto_publish
-            auto_due = (
+            early_due = (fresh_frame and interval > 0 and crop_queue is not None and
+                         any(stream_tracker.is_early(item.track_id, time.time()) and
+                             stream_tracker.can_publish(item.track_id, ts=time.time(), frame_sequence=frame.sequence)
+                             for item in detection.tracked_faces))
+            auto_due = early_due or (
                 fresh_frame and interval > 0 and face_count > 0 and time_since_last >= interval
                 and (face_count != last_face_count or time_since_last >= interval * 1.5)
             )
             manual_due = bool(manual_requests) and manual_requests[0] <= frame.sequence
-            if auto_due or manual_due:
+            if (auto_due or manual_due) and crop_queue is not None:
+                manual_replies = 0
+                while manual_requests and manual_requests[0] <= frame.sequence:
+                    manual_requests.popleft()
+                    manual_replies += 1
+                result, futures = queue_crops(detection, manual_replies > 0)
+                task = asyncio.create_task(reply_to_crops(result, futures, auto_due, manual_replies))
+                replies.add(task)
+                task.add_done_callback(reply_finished)
+                if auto_due:
+                    last_auto_publish = current_time
+                    last_face_count = face_count
+            elif auto_due or manual_due:
                 publish_error = None
                 try:
                     result = await _publish_detected_frame(detection)
@@ -884,7 +1000,7 @@ async def ws_stream(ws: WebSocket) -> None:
                     await send(manual_response)
 
             if fresh_frame:
-                await asyncio.sleep(0.03)  # ~30fps cap for processing
+                await asyncio.sleep(max(0, 1 / 30 - (loop.time() - frame_started)))
 
     async def receiver() -> None:
         """Receive binary JPEG frames and text JSON commands from browser."""
@@ -910,7 +1026,7 @@ async def ws_stream(ws: WebSocket) -> None:
                     previous_sequence = browser_frame.sequence if browser_frame is not None else 0
                     if previous_sequence > last_started_sequence:
                         count(frames_dropped=1)
-                    browser_frame = _BrowserFrame(decoded, time.time(), previous_sequence + 1)
+                    browser_frame = _BrowserFrame(decoded, time.time(), previous_sequence + 1, int(totals["binary_messages_received"]))
                     count(frames_received=1, bytes_received=len(raw))
                     work_ready.set()
                 else:
@@ -937,16 +1053,24 @@ async def ws_stream(ws: WebSocket) -> None:
                                               ("schema_version", "report_seq", "uptime_ms", "selected_fps")})
                     browser["scheduler"] = numeric_fields(payload.get("scheduler"))
                     browser["capture"] = numeric_fields(payload.get("capture"))
+                    latency = payload.get("latency", {})
+                    if isinstance(latency, dict):
+                        browser["latency"] = numeric_fields(latency)
+                        for key in ("result", "overlay"):
+                            browser["latency"][key] = numeric_fields(latency.get(key))
                     event("camera_sender_stats", lecture_id, run_id=binding.run_id, stream_id=stream_id,
                           browser=browser,
                           server={"uptime_seconds": round(asyncio.get_running_loop().time() - stream_started, 3),
-                                  **totals})
+                                  **totals, "crop_queue": crop_queue.telemetry() if crop_queue else None})
                     continue
 
                 if isinstance(payload, dict) and payload.get("type") == "recognize_now":
                     if browser_frame is None:
                         await send({"type": "error", "error": "no_frame_yet", "lecture_id": lecture_id})
                     else:
+                        if len(manual_requests) >= 64 or len(replies) >= 64:
+                            await send({"type": "error", "error": "recognize_busy", "lecture_id": lecture_id})
+                            continue
                         manual_requests.append(browser_frame.sequence)
                         work_ready.set()
                 continue
@@ -967,6 +1091,14 @@ async def ws_stream(ws: WebSocket) -> None:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if crop_queue is not None:
+            await crop_queue.close()
+            _crop_queues[queue_key].discard(crop_queue)
+            if not _crop_queues[queue_key]:
+                del _crop_queues[queue_key]
+            event("crop_queue_closed", lecture_id, run_id=binding.run_id, stream_id=stream_id, **crop_queue.stats)
+        if replies:
+            await asyncio.gather(*replies, return_exceptions=True)
         log_frame_counts(final=True)
         event("camera_stream_closed", lecture_id, run_id=binding.run_id, stream_id=stream_id)
 
