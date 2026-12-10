@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import aio_pika
+from aiormq.exceptions import ChannelInvalidStateError, DeliveryError, PublishError
 from pamqp.commands import Basic
 
 # По умолчанию используем бинарный формат (raw JPEG в body, метаданные в headers).
@@ -24,6 +25,12 @@ class LectureBinding:
     queue_name: str
     routing_key: str
     queue: aio_pika.Queue
+
+
+class CropPublishError(RuntimeError):
+    def __init__(self, outcome: str):
+        super().__init__("crop_publish_failed")
+        self.outcome = outcome
 
 
 class FacePublisher:
@@ -47,6 +54,7 @@ class FacePublisher:
         self._exchange: aio_pika.Exchange | None = None
 
         self._bindings: dict[str, LectureBinding] = {}
+        self._ending: set[str] = set()
         self._lock = asyncio.Lock()
 
     async def connect(self) -> None:
@@ -77,6 +85,17 @@ class FacePublisher:
     def lecture_binding(self, lecture_id: str) -> LectureBinding | None:
         return self._bindings.get(lecture_id)
 
+    def is_lecture_ending(self, lecture_id: str) -> bool:
+        return lecture_id in self._ending
+
+    def begin_end_lecture(self, lecture_id: str, run_id: str | None) -> LectureBinding | None:
+        binding = self.lecture_binding(lecture_id)
+        if binding is not None:
+            if run_id is not None and binding.run_id != run_id:
+                raise ValueError("lecture_run_changed")
+            self._ending.add(lecture_id)
+        return binding
+
     def _queue_name(self, lecture_id: str) -> str:
         return self._lecture_queue_template.format(lecture_id=lecture_id)
 
@@ -96,6 +115,8 @@ class FacePublisher:
             raise RuntimeError("publisher not connected")
 
         async with self._lock:
+            if self.is_lecture_ending(lecture_id):
+                raise RuntimeError("lecture_ending")
             existing = self._bindings.get(lecture_id)
             if existing:
                 return existing
@@ -132,28 +153,24 @@ class FacePublisher:
 
     async def end_lecture(self, lecture_id: str, *, if_unused: bool = False, if_empty: bool = False, run_id: str | None = None) -> bool:
         async with self._lock:
-            binding = self._bindings.get(lecture_id)
-            if binding is None:
-                return False
-            if run_id is not None and binding.run_id != run_id:
-                raise ValueError("lecture_run_changed")
-            del self._bindings[lecture_id]
-
-        deleted_ok = True
-
-        if self._exchange:
-            try:
-                await binding.queue.unbind(self._exchange, routing_key=binding.routing_key)
-            except Exception:
-                pass
-
+            binding = self.begin_end_lecture(lecture_id, run_id)
+        if binding is None:
+            return False
         try:
-            await binding.queue.delete(if_unused=if_unused, if_empty=if_empty)
-        except Exception:
-            deleted_ok = False
-
-        event("tracking_queue_stopped", lecture_id, deleted=deleted_ok)
-        return deleted_ok
+            async with asyncio.timeout(5):
+                # DeleteOk also covers an absent queue. Use the robust channel
+                # so a confirmed deletion removes the queue from its restore registry.
+                await self._channel.queue_delete(binding.queue_name, if_unused=if_unused, if_empty=if_empty)
+        except Exception as exc:
+            event("tracking_queue_stop_pending", lecture_id, run_id=binding.run_id,
+                  error_type=type(exc).__name__)
+            return False
+        async with self._lock:
+            if self._bindings.get(lecture_id) is binding:
+                del self._bindings[lecture_id]
+                self._ending.discard(lecture_id)
+        event("tracking_queue_stopped", lecture_id, run_id=binding.run_id, deleted=True)
+        return True
 
     async def publish_face_jpeg(self, lecture_id: str, jpeg_bytes: bytes, metadata: dict | None, *, run_id: str | None = None) -> None:
         if not self._exchange:
@@ -164,6 +181,8 @@ class FacePublisher:
             raise RuntimeError(f"lecture not started: {lecture_id}")
         if run_id is not None and binding.run_id != run_id:
             raise RuntimeError("lecture_run_changed")
+        if self.is_lecture_ending(lecture_id):
+            raise RuntimeError("lecture_ending")
 
         request_id = (metadata or {}).get("request_id") or str(uuid.uuid4())
         log_fields = {key: metadata[key] for key in
@@ -195,41 +214,42 @@ class FacePublisher:
                 headers=headers,
                 delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
             )
-            try:
-                confirmation = await self._exchange.publish(msg, routing_key=binding.routing_key, mandatory=True)
-                if not isinstance(confirmation, Basic.Ack):
-                    raise RuntimeError("crop_unconfirmed")
-                event("crop_published", lecture_id, request_id=request_id, bytes=len(jpeg_bytes),
-                      outcome="queued", run_id=binding.run_id, **log_fields)
-            except Exception as exc:
-                event("crop_publish_failed", lecture_id, request_id=request_id,
-                      error_type=type(exc).__name__, **log_fields)
-                raise RuntimeError("crop_publish_failed") from None
-            return
-
-        # Legacy: JSON+base64 (back-compat для старых консьюмеров).
-        image_b64 = base64.b64encode(jpeg_bytes).decode("ascii")
-        message_data: dict[str, Any] = {
-            "request_id": request_id,
-            "image_b64": image_b64,
-            "lecture_id": lecture_id,
-        }
-        if metadata:
-            message_data.update({k: v for k, v in metadata.items() if k not in {"request_id", "lecture_id", "image_b64"}})
-        json_body = json.dumps(message_data).encode("utf-8")
-        msg = aio_pika.Message(
-            body=json_body,
-            content_type="application/json",
-            headers={"lecture_id": lecture_id},
-            delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
-        )
+        else:
+            message_data = {
+                "request_id": request_id,
+                "image_b64": base64.b64encode(jpeg_bytes).decode("ascii"),
+                "lecture_id": lecture_id,
+            }
+            if metadata:
+                message_data.update({k: v for k, v in metadata.items() if k not in message_data})
+            msg = aio_pika.Message(
+                body=json.dumps(message_data).encode("utf-8"),
+                content_type="application/json",
+                headers={"lecture_id": lecture_id},
+                delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+            )
+        log_fields.update(request_id=request_id, run_id=binding.run_id)
         try:
             confirmation = await self._exchange.publish(msg, routing_key=binding.routing_key, mandatory=True)
-            if not isinstance(confirmation, Basic.Ack):
-                raise RuntimeError("crop_unconfirmed")
-            event("crop_published", lecture_id, request_id=request_id, bytes=len(jpeg_bytes),
-                  outcome="queued", **log_fields)
+            if isinstance(confirmation, Basic.Ack):
+                event("crop_published", lecture_id, bytes=len(jpeg_bytes), outcome="queued", **log_fields)
+                return
+            outcome = "nack" if isinstance(confirmation, (Basic.Nack, Basic.Reject)) else "unconfirmed"
+            raise CropPublishError(outcome)
         except Exception as exc:
-            event("crop_publish_failed", lecture_id, request_id=request_id,
-                  error_type=type(exc).__name__, **log_fields)
-            raise RuntimeError("crop_publish_failed") from None
+            if isinstance(exc, PublishError):
+                outcome = "unroutable"
+            elif isinstance(exc, DeliveryError) and isinstance(exc.frame, (Basic.Nack, Basic.Reject)):
+                outcome = "nack"
+            elif isinstance(exc, TimeoutError):
+                outcome = "confirm_timeout_unknown"
+            elif isinstance(exc, (ConnectionError, OSError, ChannelInvalidStateError)):
+                outcome = "connection_lost"
+            elif isinstance(exc, CropPublishError):
+                outcome = exc.outcome
+            else:
+                outcome = "publish_failed"
+            event("crop_publish_failed", lecture_id, error_type=type(exc).__name__, outcome=outcome, **log_fields)
+            if isinstance(exc, TimeoutError):
+                raise
+            raise CropPublishError(outcome) from None

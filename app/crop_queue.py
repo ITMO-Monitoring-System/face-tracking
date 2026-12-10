@@ -11,6 +11,9 @@ from typing import Callable
 
 import numpy as np
 
+from .logging_utils import event
+from .rabbitmq import CropPublishError
+
 
 class EarlyAttemptBudget:
     """One event-loop-owned sliding window shared by every socket in a run."""
@@ -66,6 +69,7 @@ class CropQueue:
         self.publish_timeout = publish_timeout
         self.pending: OrderedDict[int, CropWork] = OrderedDict()
         self.history: OrderedDict[tuple[int, int], CropWork] = OrderedDict()
+        self.feedback_pending: OrderedDict[str, tuple[float, str, int, int]] = OrderedDict()
         self.active: CropWork | None = None
         self.active_bytes = 0
         self.bytes_pending = 0
@@ -143,6 +147,28 @@ class CropQueue:
         if status not in {"confirmed", "publish_timeout"}:
             self.history.pop((work.track_id, work.sequence), None)
 
+    def feedback_request_ids(self) -> list[str]:
+        now = time.monotonic()
+        while self.feedback_pending and next(iter(self.feedback_pending.values()))[0] <= now:
+            self.feedback_pending.popitem(last=False)
+        return list(self.feedback_pending)[:128]
+
+    def accept_feedback(self, outcomes: list, stream_id: str) -> None:
+        for item in outcomes:
+            if not isinstance(item, dict):
+                continue
+            request_id = item.get("request_id")
+            outcome = item.get("outcome")
+            if not isinstance(request_id, str) or not isinstance(outcome, str):
+                continue
+            expected = self.feedback_pending.get(request_id)
+            if (expected is None or expected[0] <= time.monotonic() or item.get("run_id") != self.run_id
+                    or item.get("stream_id") != stream_id
+                    or (stream_id, item.get("track_id"), item.get("frame_sequence")) != expected[1:]):
+                continue
+            self.feedback_pending.pop(request_id)
+            self.tracker.record_outcome(expected[2], expected[3], outcome)
+
     async def _run(self):
         try:
             while not self.closed:
@@ -176,7 +202,9 @@ class CropQueue:
                     if not self.current():
                         self._resolve(work, "run_changed")
                         continue
+                    encoding_started = time.monotonic()
                     jpeg = await asyncio.to_thread(self.encode, work.pixels)
+                    encoding_ms = (time.monotonic() - encoding_started) * 1000
                     work.pixels = np.empty((0,), dtype=np.uint8)
                     self.active_bytes = len(jpeg)
                     if self.closed:
@@ -193,24 +221,51 @@ class CropQueue:
                         self.stats["expired"] += 1
                         self._resolve(work, "expired")
                         continue
-                    if not self.tracker.begin_attempt(work.track_id, work.sequence, self.clock()):
+                    attempt_ts = self.clock()
+                    if not self.tracker.begin_attempt(work.track_id, work.sequence, attempt_ts):
                         self._resolve(work, "skipped_by_tracker")
                         continue
-                    if self.tracker.is_early(work.track_id, self.clock()) and not self.budget.take(first=self.tracker.is_first_attempt(work.track_id)):
+                    if self.tracker.is_early(work.track_id, attempt_ts) and not self.budget.take(first=self.tracker.is_first_attempt(work.track_id)):
                         self._resolve(work, "rate_limited")
                         continue
+                    self.tracker.use_feedback_retry(work.track_id, attempt_ts)
                     work.attempt_started = True
+                    fields = dict(request_id=work.metadata["request_id"], run_id=self.run_id,
+                                  stream_id=work.metadata.get("stream_id"), track_id=work.track_id,
+                                  frame_sequence=work.sequence,
+                                  queue_wait_ms=round((encoding_started - work.created) * 1000, 3),
+                                  encoding_ms=round(encoding_ms, 3))
+                    event("crop_publish_started", self.lecture_id, **fields)
+                    publish_started = time.monotonic()
+                    outcome = "confirmed"
                     try:
                         async with asyncio.timeout(self.publish_timeout):
                             await self.publisher.publish_face_jpeg(
                                 self.lecture_id, jpeg, metadata=work.metadata, run_id=self.run_id,
                             )
                     except TimeoutError:
+                        outcome = "confirm_timeout_unknown"
                         self.stats["failed"] += 1
                         self.stats["publish_timeouts"] += 1
                         self._resolve(work, "publish_timeout")
                         continue
-                    self.tracker.mark_published([work.track_id], ts=self.clock(), frame_sequence=work.sequence)
+                    except asyncio.CancelledError:
+                        outcome = "cancelled"
+                        raise
+                    except Exception as exc:
+                        outcome = exc.outcome if isinstance(exc, CropPublishError) else "publish_failed"
+                        raise
+                    finally:
+                        event("crop_publish_finished", self.lecture_id, outcome=outcome,
+                              publish_ms=round((time.monotonic() - publish_started) * 1000, 3), **fields)
+                    wants_feedback = self.tracker.mark_published(
+                        [work.track_id], ts=self.clock(), frame_sequence=work.sequence, attempted_at=attempt_ts,
+                    )
+                    stream_id = work.metadata.get("stream_id")
+                    if wants_feedback and stream_id:
+                        self.feedback_pending[work.metadata["request_id"]] = (
+                            time.monotonic() + 15.0, stream_id, work.track_id, work.sequence,
+                        )
                     self.stats["confirmed"] += 1
                     self._resolve(work, "confirmed")
                 except asyncio.CancelledError:

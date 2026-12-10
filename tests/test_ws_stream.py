@@ -16,6 +16,11 @@ from app.detector import FaceBox, FaceDetector
 from app.tracker import IoUTracker, Track
 
 
+PRIMARY = FaceBox(107, 107, 36, 36, ((117, 120), (131, 120), (124, 128)))
+NESTED_DUPLICATE = FaceBox(80, 80, 90, 90, PRIMARY.landmarks)
+NEIGHBOR = PRIMARY.translated(28, 3)
+
+
 class BrowserSocket:
     def __init__(self):
         self.incoming = asyncio.Queue()
@@ -35,8 +40,8 @@ class BrowserSocket:
     async def send(self, message):
         self.outgoing.put_nowait(message)
 
-    async def frame(self, shade=0):
-        image = np.full((64, 64, 3), shade, dtype=np.uint8)
+    async def frame(self, shade=0, size=64):
+        image = np.full((size, size, 3), shade, dtype=np.uint8)
         _, jpeg = cv2.imencode(".jpg", image)
         await self.deliver({"type": "websocket.receive", "bytes": jpeg.tobytes()})
 
@@ -76,6 +81,7 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(
             main.publisher, "lecture_binding", return_value=SimpleNamespace(run_id="test-run"),
         ))
+        self.enterContext(patch.object(main.publisher, "_ending", set()))
         self.log = self.enterContext(patch.object(main, "event"))
 
     @asynccontextmanager
@@ -104,6 +110,28 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
     def published_metadata(self):
         return [call.kwargs["metadata"] for call in self.publish.await_args_list]
 
+    async def test_nested_duplicate_is_removed_before_tracking_and_cropping(self):
+        for expected in ([PRIMARY], [PRIMARY, NEIGHBOR]):
+            with self.subTest(faces=len(expected)):
+                self.publish.reset_mock()
+                with patch.multiple(main.detector, _tile_enabled=False, _far_regions=()), \
+                        patch.object(main.detector, "detect", wraps=FaceDetector.detect.__get__(main.detector)), \
+                        patch.object(main.detector, "_detect_single", return_value=[NESTED_DUPLICATE, *expected]):
+                    async with self.connect() as socket:
+                        await socket.frame(size=200)
+                        response = await self.receive(socket, "faces")
+                        self.assertEqual(len(response["faces"]), len(expected))
+                        ids = [track["id"] for track in response["tracks"]]
+                        self.assertEqual(len(set(ids)), len(expected))
+                        self.assertEqual((await self.recognize(socket))["published"], len(expected))
+                    metadata = self.published_metadata()
+                    self.assertEqual([item["track_id"] for item in metadata], ids)
+                    self.assertEqual([item["original_bbox"] for item in metadata],
+                                     [[f.x, f.y, f.w, f.h] for f in expected])
+                    summary = next(call for call in reversed(self.log.call_args_list)
+                                   if call.args[0] == "camera_frame_counts")
+                    self.assertEqual(summary.kwargs["duplicates_merged"], 1)
+
     async def test_idle_socket_detects_once_and_manual_reuses_result(self):
         async with self.connect() as socket:
             await socket.recognize()
@@ -126,7 +154,7 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
     async def test_newest_frame_replaces_pending_frames_and_serves_waiting_command(self):
         first_started, release_first = Event(), Event()
 
-        def detect(frame):
+        def detect(frame, *, frame_number):
             shade = int(frame[0, 0, 0])
             if shade == 10:
                 first_started.set()
@@ -151,6 +179,7 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.receive(socket, "recognize_result"))["data"]["published"], 1)
 
         self.assertEqual([int(call.args[0][0, 0, 0]) for call in self.detect.call_args_list], [10, 40])
+        self.assertEqual([call.kwargs["frame_number"] for call in self.detect.call_args_list], [1, 2])
         metadata, = self.published_metadata()
         self.assertEqual((metadata["frame_sequence"], metadata["ts"]), (4, 104.0))
         self.assertEqual(metadata["original_bbox"], [40, 8, 16, 16])
@@ -199,12 +228,34 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((first["track_id"], second["track_id"]), (1, 1))
         self.assertNotEqual(first["stream_id"], second["stream_id"])
 
+    async def test_interleaved_sockets_tile_their_own_second_and_fourth_frames(self):
+        passes = []
+
+        def detect_single(image):
+            passes.append(int(image[0, 0, 0]))
+            return []
+
+        with patch.multiple(main.detector, _tile_enabled=True, _tile_rows=2, _tile_cols=4,
+                            _tile_every_n_frames=2, _frame_counter=0, _far_regions=()), \
+                patch.object(main.detector, "detect", wraps=FaceDetector.detect.__get__(main.detector)), \
+                patch.object(main.detector, "_detect_single", side_effect=detect_single):
+            async with self.connect() as a, self.connect() as b:
+                for frame in range(1, 5):
+                    for socket, shade in ((a, 10 + frame), (b, 20 + frame)):
+                        if frame == 2:
+                            await socket.deliver({"type": "websocket.receive", "bytes": b"broken"})
+                        await socket.frame(shade)
+                        await self.receive(socket, "faces")
+                        self.assertEqual((await self.recognize(socket))["published"], 0)
+                        self.assertEqual(passes.count(shade), 9 if frame % 2 == 0 else 1)
+            self.assertEqual(main.detector._frame_counter, 0)
+
     async def test_manual_and_auto_share_one_publication_during_inference_and_publish(self):
         self.enterContext(patch.multiple(main.settings, auto_publish_interval=0.01, tracker_enabled=False))
         detection_started, release_detection = Event(), Event()
         publish_started, release_publish = asyncio.Event(), asyncio.Event()
 
-        def detect(frame):
+        def detect(frame, *, frame_number):
             detection_started.set()
             if not release_detection.wait(3):
                 raise TimeoutError("detection was not released")
@@ -301,12 +352,12 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         second_worker_started = Event()
         detect_faces = main._detect_browser_faces
 
-        def observed_worker(frame, *args):
+        def observed_worker(frame, *args, **kwargs):
             if frame[0, 0, 0] == 20:
                 second_worker_started.set()
-            return detect_faces(frame, *args)
+            return detect_faces(frame, *args, **kwargs)
 
-        def detect(frame):
+        def detect(frame, *, frame_number):
             if frame[0, 0, 0] == 10:
                 first_started.set()
                 if not release_first.wait(3):
@@ -367,6 +418,22 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         jpeg = np.frombuffer(self.publish.await_args.args[1], dtype=np.uint8)
         self.assertAlmostEqual(int(cv2.imdecode(jpeg, cv2.IMREAD_COLOR)[0, 0, 0]), 180, delta=2)
 
+    async def test_local_recovery_merges_nested_full_frame_box_before_tracking(self):
+        separate_face = FaceBox(183, 107, 30, 30)
+        self.detect.side_effect = [[PRIMARY], [NESTED_DUPLICATE, separate_face]]
+        self.near.return_value = [PRIMARY]
+        async with self.connect() as socket:
+            await socket.frame(size=240)
+            first = await self.receive(socket, "faces")
+            self.frame_ts = 100.2
+            await socket.frame(size=240)
+            recovered = await self.receive(socket, "faces")
+            self.assertEqual(len(recovered["faces"]), 2)
+            self.assertIn(first["tracks"][0], recovered["tracks"])
+            self.assertEqual((await self.recognize(socket))["published"], 2)
+        boxes = {tuple(item["original_bbox"]) for item in self.published_metadata()}
+        self.assertEqual(boxes, {(107, 107, 36, 36), (183, 107, 30, 30)})
+
     async def test_local_rechecks_are_limited_and_rotate_across_missed_tracks(self):
         boxes = [FaceBox(x, 8, 8, 8) for x in (4, 24, 44)]
         self.detect.side_effect = [boxes, [], [], []]
@@ -379,7 +446,7 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
                          [boxes[0], boxes[1], boxes[2], boxes[0], boxes[1], boxes[2]])
 
     async def test_local_search_skips_tile_frames_and_positions_older_than_500ms(self):
-        def detect(frame):
+        def detect(frame, *, frame_number):
             main.detector._last_detection_used_tiles = frame[0, 0, 0] == 20
             return [self.face] if frame[0, 0, 0] == 10 else []
         self.detect.side_effect = detect
@@ -521,6 +588,63 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["frame_sequence"] for m in metadata], [1, 2, 3, 5])
         self.assertEqual(len({m["request_id"] for m in metadata}), 4)
 
+    async def test_feedback_poll_adds_exactly_one_fresh_retry_for_three_no_matches(self):
+        reached = asyncio.Event()
+        release = asyncio.Event()
+        responded = asyncio.Event()
+
+        async def feedback(url, *, json, timeout):
+            reached.set()
+            await release.wait()
+            metadata = self.published_metadata()
+            fields = ("run_id", "stream_id", "track_id", "frame_sequence", "request_id")
+            outcomes = [{**{key: item[key] for key in fields}, "outcome": "no_match"}
+                        for item in metadata if item["request_id"] in json["request_ids"]]
+            malicious = [
+                {**item, "run_id": "old-run", "outcome": "match"} for item in outcomes
+            ] + [
+                {**item, "stream_id": "other-stream", "outcome": "match"} for item in outcomes
+            ]
+            responded.set()
+            return SimpleNamespace(raise_for_status=lambda: None,
+                                   json=lambda: {"outcomes": [*malicious, *outcomes, *outcomes]})
+
+        client = SimpleNamespace(post=AsyncMock(side_effect=feedback))
+        with patch.object(main.app, "state", SimpleNamespace(http_client=client)):
+            async with self.connect() as socket:
+                try:
+                    for timestamp in (100.0, 100.5, 101.0):
+                        self.frame_ts = timestamp
+                        await socket.frame()
+                        await self.receive(socket, "faces")
+                        self.assertEqual((await self.recognize(socket))["published"], 1)
+                    await asyncio.wait_for(reached.wait(), 2)
+                    self.frame_ts = 104.9
+                    await socket.frame()
+                    self.assertEqual((await self.receive(socket, "faces"))["input_sequence"], 4)
+                    self.assertEqual((await self.recognize(socket))["published"], 0)
+                finally:
+                    release.set()
+                await asyncio.wait_for(responded.wait(), 2)
+                self.frame_ts = 105.0
+                await socket.frame()
+                self.assertEqual((await self.receive(socket, "faces"))["input_sequence"], 5)
+                self.assertEqual((await self.recognize(socket))["published"], 1)
+                self.frame_ts = 109.0
+                await socket.frame()
+                await self.receive(socket, "faces")
+                self.assertEqual((await self.recognize(socket))["published"], 0)
+        self.assertEqual([item["frame_sequence"] for item in self.published_metadata()], [1, 2, 3, 5])
+
+    def test_confirmed_match_preserves_normal_retry_schedule(self):
+        tracker = IoUTracker()
+        tracker.update([self.face], ts=100.0)
+        for sequence, timestamp in enumerate((100.0, 100.5, 101.0), start=1):
+            tracker.mark_published([1], ts=timestamp, frame_sequence=sequence)
+            tracker.record_outcome(1, sequence, "match" if sequence == 2 else "no_match")
+        self.assertFalse(tracker.can_publish(1, ts=105.0, frame_sequence=4))
+        self.assertTrue(tracker.can_publish(1, ts=131.0, frame_sequence=4))
+
     async def test_failed_first_attempt_does_not_consume_success_or_hold_track(self):
         self.publish.side_effect = [RuntimeError("outage"), None, None, None]
         async with self.connect() as socket:
@@ -558,7 +682,6 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         self.publish.side_effect = blocked
         async def delete(*args, **kwargs):
             self.assertTrue(release.is_set())
-            queue, = main._crop_queues[("9", "test-run")]
             self.assertTrue(queue.worker.done())
             return True
         self.enterContext(patch.object(main.publisher, "end_lecture", side_effect=delete))
@@ -568,6 +691,7 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
             await self.receive(socket, "faces")
             await socket.recognize()
             await started.wait()
+            queue, = main._crop_queues[("9", "test-run")]
             ending = asyncio.create_task(main._end_lecture("9", main.LectureEndRequest(run_id="test-run")))
             await asyncio.sleep(.01)
             async with self.connect() as refused:
@@ -575,7 +699,43 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
             release.set()
             self.assertTrue((await ending)["deleted"])
             self.assertEqual((await self.receive(socket, "recognize_result"))["data"]["published"], 1)
-        self.assertFalse(main._ending_runs)
+
+    async def test_delete_failure_keeps_run_closed_to_frames_and_archive_error_is_separate(self):
+        bound = SimpleNamespace(run_id="test-run")
+        main.publisher.lecture_binding.side_effect = lambda _: bound
+
+        async def delete(*args, **kwargs):
+            nonlocal bound
+            if delete_mock.await_count == 1:
+                return False
+            if bound is None:
+                return False
+            bound = None
+            return True
+
+        delete_mock = self.enterContext(patch.object(main.publisher, "end_lecture", side_effect=delete))
+        archive = self.enterContext(patch.object(main, "control_lecture_archive", new_callable=AsyncMock))
+        archive.side_effect = [OSError("archive unavailable"), None]
+        request = main.LectureEndRequest(run_id="test-run")
+        async with self.connect() as socket:
+            await socket.frame()
+            await self.receive(socket, "faces")
+            with self.assertRaises(main.HTTPException) as pending:
+                await main._end_lecture("9", request)
+            self.assertEqual(pending.exception.status_code, 503)
+            archive.assert_not_awaited()
+            await socket.frame()
+            self.assertEqual((await socket.next_message())["type"], "websocket.close")
+            self.detect.assert_called_once()
+        with self.assertRaises(main.HTTPException) as stale:
+            await main._end_lecture("9", main.LectureEndRequest(run_id="old-run"))
+        self.assertEqual(stale.exception.status_code, 409)
+        stopped = await main._end_lecture("9", request)
+        self.assertTrue(stopped["deleted"])
+        self.assertEqual(stopped["archive_error"], "lecture_archive_stop_failed")
+        repeated = await main._end_lecture("9", request)
+        self.assertTrue(repeated["ok"])
+        self.assertFalse(repeated["deleted"])
 
 
 class CropQueueTest(unittest.IsolatedAsyncioTestCase):
@@ -800,6 +960,7 @@ class CropQueueTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_publish_timeout_releases_worker_and_track_for_next_frame(self):
         self.queue.publish_timeout = .05
+        log = self.enterContext(patch("app.crop_queue.event"))
         cancelled = asyncio.Event()
 
         async def publish(*args, metadata, **kwargs):
@@ -822,9 +983,75 @@ class CropQueueTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.stats["publish_timeouts"], 1)
         self.assertEqual(self.queue.active_bytes, 0)
         self.assertEqual(self.publisher.publish_face_jpeg.await_count, 2)
+        first_id = self.publisher.publish_face_jpeg.await_args_list[0].kwargs["metadata"]["request_id"]
+        started, timed_out, next_started, confirmed = log.call_args_list
+        self.assertEqual(started.args, ("crop_publish_started", "9"))
+        self.assertEqual(timed_out.args, ("crop_publish_finished", "9"))
+        self.assertEqual(timed_out.kwargs["outcome"], "confirm_timeout_unknown")
+        for field in ("request_id", "run_id", "stream_id", "track_id", "frame_sequence",
+                      "queue_wait_ms", "encoding_ms"):
+            self.assertEqual(started.kwargs[field], timed_out.kwargs[field])
+        self.assertEqual(timed_out.kwargs["request_id"], first_id)
+        self.assertEqual(timed_out.kwargs["frame_sequence"], 1)
+        self.assertGreaterEqual(timed_out.kwargs["publish_ms"], 45)
+        self.assertEqual(next_started.kwargs["frame_sequence"], 2)
+        self.assertEqual(confirmed.kwargs["outcome"], "confirmed")
 
 
 class LocalDetectorTest(unittest.TestCase):
+    def test_tracker_maximizes_pair_count_then_iou_independently_of_box_order(self):
+        def face(x):
+            return FaceBox(x, 0, 30, 30)
+
+        for candidates in ([face(8), face(0)], [face(6), face(13)]):
+            for order in (candidates, candidates[::-1]):
+                tracker = IoUTracker(iou_threshold=.3)
+                self.assertEqual([item.track_id for item in tracker.update([face(0), face(18)])], [1, 2])
+                ids = {item.face.x: item.track_id for item in tracker.update(order)}
+                expected = {8: 2, 0: 1} if candidates[0].x == 8 else {6: 1, 13: 2}
+                self.assertEqual(ids, expected)
+
+    def test_overlapping_faces_with_distinct_landmarks_survive_both_orders(self):
+        neighbor = PRIMARY.translated(12, 0)
+        self.assertGreater(main.detector._iou(PRIMARY, neighbor), main.detector._tile_nms_iou)
+        for pair in ([PRIMARY, neighbor], [neighbor, PRIMARY]):
+            self.assertCountEqual(main.detector.merge_faces(pair), pair)
+
+    def test_missing_or_ambiguous_landmarks_do_not_trigger_nested_merge(self):
+        shifted = tuple((x + 7, y) for x, y in PRIMARY.landmarks)
+        for landmarks in ((), shifted):
+            large = FaceBox(80, 80, 90, 90, landmarks)
+            self.assertCountEqual(main.detector.merge_faces([large, PRIMARY]), [large, PRIMARY])
+
+    def test_roi_merges_duplicate_but_rejects_two_distinct_candidates(self):
+        image = np.zeros((200, 200, 3), dtype=np.uint8)
+        track = Track(1, PRIMARY, 100, 100)
+        neighbor = PRIMARY.translated(12, 0)
+        with patch.object(main.detector, "detect", side_effect=[[], []]), \
+                patch.object(main.detector, "_last_detection_used_tiles", False), \
+                patch.object(main.detector, "last_detection_stats", {}), \
+                patch.object(main.settings, "tracker_iou_threshold", .3), \
+                patch.object(main.detector, "detect_near", side_effect=[
+                    [NESTED_DUPLICATE, PRIMARY], [NESTED_DUPLICATE, PRIMARY, neighbor],
+                ]):
+            measured = {}
+            self.assertEqual(main._detect_browser_faces(image, [track], 0, measured)[0], [PRIMARY])
+            self.assertEqual(measured["duplicates_merged"], 1)
+            self.assertEqual(main._detect_browser_faces(image, [track], 0)[0], [])
+
+    def test_mediapipe_landmarks_use_image_and_tile_coordinates(self):
+        detector = FaceDetector.__new__(FaceDetector)
+        detector._detector = SimpleNamespace(process=lambda _: SimpleNamespace(detections=[
+            SimpleNamespace(location_data=SimpleNamespace(
+                relative_bounding_box=SimpleNamespace(xmin=.1, ymin=.1, width=.5, height=.5),
+                relative_keypoints=[SimpleNamespace(x=x, y=y) for x, y in
+                                    ((.2, .2), (.4, .2), (.3, .4), (.3, .5))],
+            )),
+        ]))
+        face, = detector._detect_single(np.zeros((40, 100, 3), dtype=np.uint8))
+        self.assertEqual(face.landmarks, ((20, 8), (40, 8), (30, 16)))
+        self.assertEqual(face.translated(10, 30).landmarks, ((30, 38), (50, 38), (40, 46)))
+
     def test_tile_stats_separate_rescued_empty_frames_and_small_candidates(self):
         image = np.zeros((64, 64, 3), dtype=np.uint8)
         with patch.multiple(main.detector, _tile_enabled=True, _tile_cols=1, _tile_rows=1,
@@ -931,6 +1158,7 @@ class FarRegionsTest(unittest.TestCase):
         image = np.zeros((1080, 1920, 3), dtype=np.uint8)
         for cadence, regions, expected in (
                 (2, (), 60), (1, (), 108),
+                (2, ((.1, .1, .4, .3), (.5, .1, .4, .3)), 72),
                 (6, ((.1, .1, .4, .3), (.5, .1, .4, .3)), 48)):
             with patch.multiple(main.detector, _tile_enabled=True, _tile_cols=4, _tile_rows=2,
                                 _tile_every_n_frames=cadence, _frame_counter=0, _far_regions=regions), \

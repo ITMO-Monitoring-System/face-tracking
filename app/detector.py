@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from math import dist, isfinite
 from dataclasses import dataclass
 from typing import List
 
@@ -15,6 +16,11 @@ class FaceBox:
     y: int
     w: int
     h: int
+    landmarks: tuple[tuple[float, float], ...] = ()
+
+    def translated(self, x: int, y: int) -> FaceBox:
+        return FaceBox(self.x + x, self.y + y, self.w, self.h,
+                       tuple((px + x, py + y) for px, py in self.landmarks))
 
 
 @dataclass(frozen=True)
@@ -91,35 +97,76 @@ class FaceDetector:
             fw = int(min(bb.width, 1.0 - max(0.0, bb.xmin)) * w_img)
             fh = int(min(bb.height, 1.0 - max(0.0, bb.ymin)) * h_img)
             if fw > 0 and fh > 0:
-                faces.append(FaceBox(x, y, fw, fh))
+                # MediaPipe orders the points as right eye, left eye, nose, then others.
+                points = det.location_data.relative_keypoints[:3]
+                landmarks = tuple((point.x * w_img, point.y * h_img) for point in points)
+                faces.append(FaceBox(x, y, fw, fh, landmarks))
 
         return faces
 
     @staticmethod
-    def _iou(a: FaceBox, b: FaceBox) -> float:
-        """Intersection over Union for two bounding boxes."""
+    def _intersection(a: FaceBox, b: FaceBox) -> int:
         x1 = max(a.x, b.x)
         y1 = max(a.y, b.y)
         x2 = min(a.x + a.w, b.x + b.w)
         y2 = min(a.y + a.h, b.y + b.h)
-        inter = max(0, x2 - x1) * max(0, y2 - y1)
+        return max(0, x2 - x1) * max(0, y2 - y1)
+
+    @staticmethod
+    def _iou(a: FaceBox, b: FaceBox) -> float:
+        """Intersection over Union for two bounding boxes."""
+        inter = FaceDetector._intersection(a, b)
         if inter == 0:
             return 0.0
         area_a = a.w * a.h
         area_b = b.w * b.h
         return inter / (area_a + area_b - inter)
 
-    def _nms(self, faces: List[FaceBox]) -> List[FaceBox]:
-        """Non-maximum suppression: remove duplicate detections from overlapping tiles."""
+    @staticmethod
+    def _same_landmarks(a: FaceBox, b: FaceBox) -> bool | None:
+        for face in (a, b):
+            if len(face.landmarks) != 3 or not all(
+                isfinite(value) for point in face.landmarks for value in point
+            ):
+                return None
+        scale = min(dist(*a.landmarks[:2]), dist(*b.landmarks[:2]))
+        if scale < 2:
+            return None
+        offsets = [dist(p, q) / scale for p, q in zip(a.landmarks, b.landmarks)]
+        if max(offsets) <= 0.35:
+            return True
+        if sum(offset >= 0.75 for offset in offsets) >= 2:
+            return False
+        return None
+
+    def _nested_duplicate(self, small: FaceBox, large: FaceBox) -> bool:
+        small_area = small.w * small.h
+        if (small_area <= 0 or large.w * large.h < 1.6 * small_area
+                or self._intersection(small, large) < 0.85 * small_area):
+            return False
+        centers = ((small.x + small.w / 2, small.y + small.h / 2),
+                   (large.x + large.w / 2, large.y + large.h / 2))
+        return dist(*centers) <= 0.35 * min(small.w, small.h) and self._same_landmarks(small, large) is True
+
+    def merge_faces(self, faces: List[FaceBox], *, require_matching_landmarks: bool = False) -> List[FaceBox]:
+        """Prefer the tighter box for a confirmed nested duplicate."""
         if len(faces) <= 1:
             return faces
-        # Sort by area descending (prefer larger detections)
         sorted_faces = sorted(faces, key=lambda f: f.w * f.h, reverse=True)
         keep: List[FaceBox] = []
-        for face in sorted_faces:
-            if all(self._iou(face, kept) < self._tile_nms_iou for kept in keep):
+        matching_landmarks = (True,) if require_matching_landmarks else (True, None)
+        for index, face in enumerate(sorted_faces):
+            if any(self._nested_duplicate(small, face) for small in sorted_faces[index + 1:]):
+                continue
+            if not any(self._iou(face, kept) >= self._tile_nms_iou
+                       and self._same_landmarks(face, kept) in matching_landmarks for kept in keep):
                 keep.append(face)
         return keep
+
+    def _merge_detections(self, faces: List[FaceBox]) -> List[FaceBox]:
+        merged = self.merge_faces(faces)
+        self.last_detection_stats["duplicates_merged"] = len(faces) - len(merged)
+        return merged
 
     def _generate_tiles(self, h: int, w: int) -> List[tuple]:
         """Generate (x_offset, y_offset, tile_w, tile_h) for overlapping tiles."""
@@ -144,7 +191,7 @@ class FaceDetector:
                 tiles.append((x_off, y_off, tile_w, tile_h))
         return tiles
 
-    def detect(self, bgr: np.ndarray) -> List[FaceBox]:
+    def detect(self, bgr: np.ndarray, *, frame_number: int | None = None) -> List[FaceBox]:
         self._last_detection_used_tiles = False
         self.last_detection_stats = {
             "full_frame_frames": 1, "full_frame_faces": 0, "full_frame_empty_frames": 0,
@@ -163,8 +210,10 @@ class FaceDetector:
             return self._detect_far(bgr, full_faces)
 
         # Tiled detection only every N frames to reduce CPU load
-        self._frame_counter += 1
-        if self._frame_counter % self._tile_every_n_frames != 0:
+        if frame_number is None:
+            self._frame_counter += 1
+            frame_number = self._frame_counter
+        if frame_number % self._tile_every_n_frames != 0:
             return self._detect_far(bgr, full_faces)
 
         # Tiled detection for small faces
@@ -181,9 +230,7 @@ class FaceDetector:
             for f in detected:
                 self.last_detection_stats["tile_candidates"] += 1
                 # Translate to full-frame coordinates
-                global_face = FaceBox(
-                    x=f.x + x_off, y=f.y + y_off, w=f.w, h=f.h,
-                )
+                global_face = f.translated(x_off, y_off)
                 # Skip very small detections (likely noise)
                 if global_face.w >= self._tile_min_face_px and global_face.h >= self._tile_min_face_px:
                     tile_faces.append(global_face)
@@ -195,11 +242,11 @@ class FaceDetector:
         # A frame rescued by tiles had no full-frame detections at all.
         self.last_detection_stats["tile_only_frames"] = int(not full_faces and bool(tile_faces))
         self.last_detection_stats["tile_empty_frames"] = int(not all_faces)
-        return self._nms(all_faces)
+        return self._merge_detections(all_faces)
 
     def _detect_far(self, bgr: np.ndarray, full_faces: List[FaceBox]) -> List[FaceBox]:
         if not self._far_regions:
-            return full_faces
+            return self._merge_detections(full_faces)
         started = time.perf_counter()
         h_img, w_img = bgr.shape[:2]
         found = []
@@ -213,13 +260,13 @@ class FaceDetector:
             self.last_detection_stats["model_passes"] += 1
             self.last_detection_stats["far_region_passes"] += 1
             self.last_detection_stats["far_region_candidates"] += len(candidates)
-            accepted = [FaceBox(face.x + x, face.y + y, face.w, face.h) for face in candidates
+            accepted = [face.translated(x, y) for face in candidates
                         if face.w >= self._tile_min_face_px and face.h >= self._tile_min_face_px]
             self.last_detection_stats[f"far_region_{index}_faces"] = len(accepted)
             found.extend(accepted)
         self.last_detection_stats["far_region_faces"] = len(found)
         self.last_detection_stats["far_region_ms_total"] = (time.perf_counter() - started) * 1000
-        return self._nms(full_faces + found)
+        return self._merge_detections(full_faces + found)
 
     @property
     def last_detection_used_tiles(self) -> bool:
@@ -233,7 +280,7 @@ class FaceDetector:
             return []
         x = max(0, min(previous.x + previous.w // 2 - side // 2, w - side))
         y = max(0, min(previous.y + previous.h // 2 - side // 2, h - side))
-        return [FaceBox(face.x + x, face.y + y, face.w, face.h)
+        return [face.translated(x, y)
                 for face in self._detect_single(bgr[y:y + side, x:x + side])]
 
     @staticmethod

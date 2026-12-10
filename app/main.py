@@ -6,7 +6,7 @@ import math
 import time
 import uuid
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from threading import Lock
 from typing import Annotated, Any
@@ -26,6 +26,7 @@ import httpx
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
+from starlette.websockets import WebSocketState
 
 from .crop_queue import CropQueue, EarlyAttemptBudget
 from .camera import CameraWorker
@@ -93,7 +94,6 @@ tracker = IoUTracker(
 _detector_lock = Lock()
 _crop_queues: dict[tuple[str, str], set[CropQueue]] = {}
 _early_budgets: dict[tuple[str, str], EarlyAttemptBudget] = {}
-_ending_runs: set[tuple[str, str]] = set()
 
 
 def _detect_faces(frame: np.ndarray) -> list[FaceBox]:
@@ -104,14 +104,14 @@ def _detect_faces(frame: np.ndarray) -> list[FaceBox]:
 
 def _detect_browser_faces(
     frame: np.ndarray, recent_tracks: list[Track] | None, roi_after_id: int,
-    metrics: dict[str, int | float] | None = None,
+    metrics: dict[str, int | float] | None = None, *, frame_number: int | None = None,
 ) -> tuple[list[FaceBox], int]:
     # Keep full-frame, tile and local passes under the same lock, even on cancellation.
     measured = metrics if metrics is not None else {}
     with _detector_lock:
         started = time.perf_counter()
         try:
-            faces = detector.detect(frame)
+            faces = detector.detect(frame, frame_number=frame_number)
             measured.update(detector.last_detection_stats)
             measured.update(roi_attempts=0, roi_accepted=0, roi_rejected=0,
                             roi_skipped_tiles=0, roi_skipped_no_recent_track=0,
@@ -133,7 +133,10 @@ def _detect_browser_faces(
                 measured["roi_attempts"] += 1
                 measured["model_passes"] = measured.get("model_passes", 0) + 1
                 measured["roi_rejected"] += 1
-                candidates = [face for face in detector.detect_near(frame, track.bbox)
+                found = detector.detect_near(frame, track.bbox)
+                merged = detector.merge_faces(found, require_matching_landmarks=True)
+                measured["duplicates_merged"] = measured.get("duplicates_merged", 0) + len(found) - len(merged)
+                candidates = [face for face in merged
                               if detector._iou(track.bbox, face) >= threshold]
                 if len(candidates) != 1:
                     continue
@@ -144,6 +147,10 @@ def _detect_browser_faces(
                 faces.append(face)
                 measured["roi_accepted"] += 1
                 measured["roi_rejected"] -= 1
+            if measured["roi_accepted"]:
+                merged = detector.merge_faces(faces, require_matching_landmarks=True)
+                measured["duplicates_merged"] += len(faces) - len(merged)
+                faces = merged
             return faces, roi_after_id
         finally:
             measured["detection_ms_total"] = (time.perf_counter() - started) * 1000
@@ -314,6 +321,20 @@ async def _stop_archive_after_failed_start(lecture_id: str) -> None:
 
 
 _lecture_operations: dict[str, tuple[asyncio.Lock, int]] = {}
+_failed_start_rollbacks: dict[str, str] = {}
+
+
+async def _finish_failed_start_rollback(lecture_id: str, run_id: str) -> bool:
+    binding = publisher.lecture_binding(lecture_id)
+    if binding is not None:
+        if binding.run_id != run_id:
+            _failed_start_rollbacks.pop(lecture_id, None)
+            return True
+        if not await publisher.end_lecture(lecture_id, run_id=run_id):
+            return False
+    await _stop_archive_after_failed_start(lecture_id)
+    _failed_start_rollbacks.pop(lecture_id, None)
+    return True
 
 
 @asynccontextmanager
@@ -389,6 +410,11 @@ async def start_lecture(
 
 
 async def _start_lecture(lecture_id: str, numeric_id: int, req: LectureStartRequest) -> dict:
+    failed_run = _failed_start_rollbacks.get(lecture_id)
+    if failed_run is not None and not await _finish_failed_start_rollback(lecture_id, failed_run):
+        raise HTTPException(status_code=503, detail="Очередь предыдущей попытки ещё не удалена. Повторите запуск.")
+    if publisher.is_lecture_ending(lecture_id):
+        raise HTTPException(status_code=409, detail="Сначала завершите предыдущий запуск лекции")
     client: httpx.AsyncClient = app.state.http_client
     try:
         archive = await control_lecture_archive(settings.lecture_logging_socket, "start", lecture_id)
@@ -397,7 +423,8 @@ async def _start_lecture(lecture_id: str, numeric_id: int, req: LectureStartRequ
             raise HTTPException(status_code=503, detail="Сервисы обновляются. Повторите запуск позже.") from e
         event("lecture_archive_start_failed", lecture_id, error_type=type(e).__name__)
         raise HTTPException(status_code=503, detail="lecture_archive_start_failed") from e
-    if publisher.lecture_binding(lecture_id) is None:
+    starting_new_run = publisher.lecture_binding(lecture_id) is None
+    if starting_new_run:
         tracker.reset()
     try:
         binding = await publisher.start_lecture(
@@ -464,13 +491,12 @@ async def _start_lecture(lecture_id: str, numeric_id: int, req: LectureStartRequ
             )
         if resp.json().get("run_id") != binding.run_id:
             raise HTTPException(status_code=502, detail="Распознаватель не подтвердил идентификатор запуска")
-    except HTTPException:
-        await publisher.end_lecture(lecture_id, run_id=binding.run_id)
-        await _stop_archive_after_failed_start(lecture_id)
-        raise
-    except Exception as e:
-        await publisher.end_lecture(lecture_id, run_id=binding.run_id)
-        await _stop_archive_after_failed_start(lecture_id)
+    except (Exception, asyncio.CancelledError) as e:
+        if starting_new_run:
+            _failed_start_rollbacks[lecture_id] = binding.run_id
+            await _finish_failed_start_rollback(lecture_id, binding.run_id)
+        if isinstance(e, (HTTPException, asyncio.CancelledError)):
+            raise
         raise HTTPException(
             status_code=502,
             detail=(
@@ -506,11 +532,9 @@ async def end_lecture(
 
 
 async def _end_lecture(lecture_id: str, req: LectureEndRequest) -> dict:
-    binding = None
     try:
-        binding = publisher.lecture_binding(lecture_id)
-        if binding is not None and (req.run_id is None or req.run_id == binding.run_id):
-            _ending_runs.add((lecture_id, binding.run_id))
+        binding = publisher.begin_end_lecture(lecture_id, req.run_id)
+        if binding is not None:
             queues = list(_crop_queues.get((lecture_id, binding.run_id), ()))
             await asyncio.gather(*(queue.close() for queue in queues))
         deleted = await publisher.end_lecture(
@@ -520,24 +544,22 @@ async def _end_lecture(lecture_id: str, req: LectureEndRequest) -> dict:
         raise HTTPException(status_code=409, detail="Запуск лекции уже изменился") from e
     except Exception as e:
         event("lecture_stop_failed", lecture_id, error_type=type(e).__name__)
-        try:
-            await control_lecture_archive(settings.lecture_logging_socket, "stop", lecture_id)
-        except Exception as archive_error:
-            event("lecture_archive_stop_failed", lecture_id, error_type=type(archive_error).__name__)
-        raise HTTPException(status_code=502, detail="lecture_stop_failed") from e
-    finally:
-        if binding is not None:
-            _ending_runs.discard((lecture_id, binding.run_id))
+        raise HTTPException(status_code=503, detail="Повторите остановку лекции") from e
+    if binding is not None and not deleted:
+        raise HTTPException(status_code=503, detail="RabbitMQ пока не подтвердил удаление очереди. Повторите остановку лекции")
     if binding is not None:
         _early_budgets.pop((lecture_id, binding.run_id), None)
     event("lecture_stopped", lecture_id, deleted=deleted)
+    archive_error = None
     try:
         archive = await control_lecture_archive(settings.lecture_logging_socket, "stop", lecture_id)
     except Exception as e:
         event("lecture_archive_stop_failed", lecture_id, error_type=type(e).__name__)
-        raise HTTPException(status_code=503, detail="lecture_archive_stop_failed") from e
+        archive = None
+        archive_error = "lecture_archive_stop_failed"
+    _failed_start_rollbacks.pop(lecture_id, None)
     return {"ok": True, "lecture_id": lecture_id, "deleted": deleted,
-            "archive_session_id": archive["session_id"] if archive else None}
+            "archive_session_id": archive["session_id"] if archive else None, "archive_error": archive_error}
 
 
 # ──────────────────────────────────────────────
@@ -667,10 +689,14 @@ async def ws_stream(ws: WebSocket) -> None:
 
     binding = publisher.lecture_binding(lecture_id)
     requested_run = ws.query_params.get("run_id")
-    if binding is None or (lecture_id, binding.run_id) in _ending_runs or (requested_run is not None and binding.run_id != requested_run):
+    if binding is None or publisher.is_lecture_ending(lecture_id) or (requested_run is not None and binding.run_id != requested_run):
         await ws.send_text(json.dumps({"type": "error", "error": "lecture_not_started", "lecture_id": lecture_id}))
         await ws.close(code=1008)
         return
+
+    def run_accepts_frames() -> bool:
+        current = publisher.lecture_binding(lecture_id)
+        return current is not None and current.run_id == binding.run_id and not publisher.is_lecture_ending(lecture_id)
 
     stream_id = uuid.uuid4().hex[:12]
     event("camera_stream_opened", lecture_id, stream_id=stream_id)
@@ -717,7 +743,7 @@ async def ws_stream(ws: WebSocket) -> None:
              "detection_ms_total": 0.0, "detection_ms_max": 0.0, "detection_cancelled": 0, "detection_errors": 0,
              "full_frame_frames": 0, "full_frame_faces": 0, "full_frame_empty_frames": 0,
              "tile_frames": 0, "tile_only_frames": 0, "tile_empty_frames": 0,
-             "tile_candidates": 0, "tile_rejected_small": 0,
+             "tile_candidates": 0, "tile_rejected_small": 0, "duplicates_merged": 0,
              "roi_attempts": 0, "roi_accepted": 0, "roi_rejected": 0,
              "roi_skipped_tiles": 0, "roi_skipped_no_recent_track": 0,
              "roi_skipped_no_missing_track": 0, "roi_skipped_disabled": 0,
@@ -891,7 +917,8 @@ async def ws_stream(ws: WebSocket) -> None:
         last_face_count = 0
         detection: _BrowserDetection | None = None
         roi_after_id = 0
-        while True:
+        processed_frame_number = 0
+        while run_accepts_frames():
             frame = browser_frame
             now = loop.time()
             if now - window_started >= 30:
@@ -909,11 +936,13 @@ async def ws_stream(ws: WebSocket) -> None:
             fresh_frame = frame.sequence > last_started_sequence
             if detection is None or fresh_frame:
                 last_started_sequence = frame.sequence
+                processed_frame_number += 1
                 recent = frame_tracker.recent_tracks(ts=frame.ts) if stream_tracker is not None else None
                 measured: dict[str, int | float] = {}
                 try:
                     faces, roi_after_id = await asyncio.to_thread(
                         _detect_browser_faces, frame.image, recent, roi_after_id, measured,
+                        frame_number=processed_frame_number,
                     )
                 except asyncio.CancelledError:
                     count(detection_cancelled=1)
@@ -922,6 +951,8 @@ async def ws_stream(ws: WebSocket) -> None:
                     count(**measured, detection_ms_max=measured.get("detection_ms_total", 0.0), detection_errors=1)
                     raise
                 elapsed = measured.get("detection_ms_total", 0.0)
+                if not run_accepts_frames():
+                    return
                 detection_durations.append(elapsed)
                 count(**measured, detection_ms_max=elapsed)
                 tracked_faces = frame_tracker.update(faces, ts=frame.ts)
@@ -1007,6 +1038,8 @@ async def ws_stream(ws: WebSocket) -> None:
         nonlocal browser_frame
         while True:
             msg = await ws.receive()
+            if not run_accepts_frames():
+                return
             ws_type = msg.get("type", "")
 
             # Binary message = JPEG frame from browser camera
@@ -1079,7 +1112,26 @@ async def ws_stream(ws: WebSocket) -> None:
             if ws_type == "websocket.disconnect":
                 break
 
-    tasks = (asyncio.create_task(processor()), asyncio.create_task(receiver()))
+    async def poll_feedback(client: httpx.AsyncClient, queue: CropQueue) -> None:
+        url = settings.connect_service_url.rstrip("/").rsplit("/", 1)[0] + "/feedback"
+        while not queue.closed:
+            request_ids = queue.feedback_request_ids()
+            if request_ids:
+                try:
+                    response = await client.post(url, json={
+                        "lecture_id": int(lecture_id), "run_id": binding.run_id, "request_ids": request_ids,
+                    }, timeout=0.5)
+                    response.raise_for_status()
+                    data = response.json()
+                    if isinstance(data, dict) and isinstance(data.get("outcomes"), list):
+                        queue.accept_feedback(data["outcomes"], stream_id)
+                except (httpx.HTTPError, ValueError):
+                    pass
+            await asyncio.sleep(0.5)
+
+    tasks = [asyncio.create_task(processor()), asyncio.create_task(receiver())]
+    client = getattr(app.state, "http_client", None)
+    feedback_task = asyncio.create_task(poll_feedback(client, crop_queue)) if client is not None and crop_queue else None
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
@@ -1088,6 +1140,9 @@ async def ws_stream(ws: WebSocket) -> None:
             except WebSocketDisconnect:
                 pass
     finally:
+        if feedback_task is not None:
+            feedback_task.cancel()
+            await asyncio.gather(feedback_task, return_exceptions=True)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -1099,6 +1154,9 @@ async def ws_stream(ws: WebSocket) -> None:
             event("crop_queue_closed", lecture_id, run_id=binding.run_id, stream_id=stream_id, **crop_queue.stats)
         if replies:
             await asyncio.gather(*replies, return_exceptions=True)
+        if not run_accepts_frames() and ws.client_state == WebSocketState.CONNECTED:
+            with suppress(RuntimeError, WebSocketDisconnect):
+                await ws.close(code=1008)
         log_frame_counts(final=True)
         event("camera_stream_closed", lecture_id, run_id=binding.run_id, stream_id=stream_id)
 
