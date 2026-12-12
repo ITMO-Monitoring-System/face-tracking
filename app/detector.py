@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import time
-from math import dist, isfinite
+from collections import Counter
 from dataclasses import dataclass
+from math import dist, isfinite
+from statistics import median
 from typing import List
 
 import cv2
@@ -60,6 +62,7 @@ class FaceDetector:
         tile_every_n_frames: int = 1,
         far_regions: list[tuple[float, float, float, float]] | None = None,
         browser_region: tuple[float, float, float, float] | None = None,
+        browser_center_region: tuple[float, float, float, float] | None = None,
     ):
         self._min_confidence = float(min_confidence)
         self._model_selection = int(model_selection)
@@ -72,6 +75,7 @@ class FaceDetector:
         self._tile_every_n_frames = max(1, tile_every_n_frames)
         self._far_regions = tuple(far_regions or ())
         self._browser_region = browser_region
+        self._browser_center_region = browser_center_region
         self._frame_counter = 0
         self._last_detection_used_tiles = False
         self.last_detection_stats: dict[str, int | float] = {}
@@ -111,33 +115,71 @@ class FaceDetector:
 
         return faces
 
-    def detect_browser_region(self, bgr: np.ndarray, faces: List[FaceBox]) -> List[FaceBox]:
+    def detect_browser_region(
+        self, bgr: np.ndarray, faces: List[FaceBox], *, region: tuple[float, float, float, float] | None = None,
+    ) -> List[FaceBox]:
         """Merge one short-range pass on the configured browser crop into the current detections."""
-        if self._browser_region is None:
+        if self._browser_region_detector is None:
             return faces
 
         h, w = bgr.shape[:2]
-        rx, ry, rw, rh = self._browser_region
-        x1, y1 = round(rx * w), round(ry * h)
-        x2, y2 = round((rx + rw) * w), round((ry + rh) * h)
-        if x1 >= x2 or y1 >= y2:
+        rx, ry, rw, rh = region if region is not None else self._browser_region
+        width, height = round(rw * w), round(rh * h)
+        if min(width, height) < 1:
             return faces
+        x1, y1 = min(round(rx * w), w - width), min(round(ry * h), h - height)
 
         started = time.perf_counter()
-        candidates = self._detect_single(bgr[y1:y2, x1:x2], model=self._browser_region_detector)
+        candidates = self._detect_single(bgr[y1:y1 + height, x1:x1 + width], model=self._browser_region_detector)
         stats = self.last_detection_stats
         stats["model_passes"] += 1
         stats.update(browser_region_passes=1, browser_region_candidates=len(candidates),
                      browser_region_faces=0, browser_region_ms_total=(time.perf_counter() - started) * 1000)
-        region_faces = [face.translated(x1, y1) for face in candidates if min(face.w, face.h) >= 20]
-        if not region_faces:
-            return faces
+        translated = [face.translated(x1, y1) for face in candidates]
+        eligible = [face for face in translated if min(face.w, face.h) >= 20]
+        stats["browser_region_rejected_small"] = len(translated) - len(eligible)
+        # Repeated detections of one face must not create spurious ambiguity.
+        region_faces = self.merge_faces(eligible, require_matching_landmarks=True)
+        stats["browser_region_internal_duplicates"] = len(eligible) - len(region_faces)
 
-        merged = self.merge_faces(faces + region_faces, require_matching_landmarks=True)
-        region_ids = {id(face) for face in region_faces}
-        stats["browser_region_faces"] = sum(id(face) in region_ids for face in merged)
-        stats["duplicates_merged"] += len(faces) + len(region_faces) - len(merged)
-        return merged
+        # Consider only cross-model pairs. Ambiguous matches can be neighbors, so
+        # remove a candidate only if it and its primary match have no other match.
+        matches = [[index for index, primary in enumerate(faces) if self._same_browser_region_face(primary, face)]
+                   for face in region_faces]
+        primary_counts = Counter(index for indices in matches for index in indices)
+        new_faces = [face for face, indices in zip(region_faces, matches)
+                     if len(indices) != 1 or primary_counts[indices[0]] != 1]
+        stats["browser_region_duplicates"] = len(region_faces) - len(new_faces)
+        stats["duplicates_merged"] += len(eligible) - len(new_faces)
+
+        if self._browser_center_region is not None:
+            rx, ry, rw, rh = self._browser_center_region
+            accepted = [face for face in new_faces
+                        if rx * w <= face.x + face.w / 2 <= (rx + rw) * w
+                        and ry * h <= face.y + face.h / 2 <= (ry + rh) * h]
+            stats["browser_region_center_rejected"] = len(new_faces) - len(accepted)
+            new_faces = accepted
+        stats["browser_region_faces"] = len(new_faces)
+        return faces + new_faces
+
+    @classmethod
+    def _same_browser_region_face(cls, a: FaceBox, b: FaceBox) -> bool:
+        if cls._nested_duplicate(a, b) or cls._nested_duplicate(b, a):
+            return True
+        if (min(a.w, a.h, b.w, b.h) <= 0
+                or max(a.w, b.w) > 1.8 * min(a.w, b.w)
+                or max(a.h, b.h) > 1.8 * min(a.h, b.h)):
+            return False
+        smaller = min((a, b), key=lambda face: (face.w * face.h, min(face.w, face.h)))
+        short_side = min(smaller.w, smaller.h)
+        if cls._intersection(a, b) < 0.85 * smaller.w * smaller.h:
+            return False
+        if dist((a.x + a.w / 2, a.y + a.h / 2), (b.x + b.w / 2, b.y + b.h / 2)) > 0.30 * short_side:
+            return False
+        if any(len(face.landmarks) != 3 or not all(isfinite(value) for point in face.landmarks for value in point)
+               for face in (a, b)):
+            return False
+        return median(dist(p, q) for p, q in zip(a.landmarks, b.landmarks)) <= 0.35 * short_side
 
     @staticmethod
     def _intersection(a: FaceBox, b: FaceBox) -> int:
@@ -174,14 +216,15 @@ class FaceDetector:
             return False
         return None
 
-    def _nested_duplicate(self, small: FaceBox, large: FaceBox) -> bool:
+    @classmethod
+    def _nested_duplicate(cls, small: FaceBox, large: FaceBox) -> bool:
         small_area = small.w * small.h
         if (small_area <= 0 or large.w * large.h < 1.6 * small_area
-                or self._intersection(small, large) < 0.85 * small_area):
+                or cls._intersection(small, large) < 0.85 * small_area):
             return False
         centers = ((small.x + small.w / 2, small.y + small.h / 2),
                    (large.x + large.w / 2, large.y + large.h / 2))
-        return dist(*centers) <= 0.35 * min(small.w, small.h) and self._same_landmarks(small, large) is True
+        return dist(*centers) <= 0.35 * min(small.w, small.h) and cls._same_landmarks(small, large) is True
 
     def merge_faces(self, faces: List[FaceBox], *, require_matching_landmarks: bool = False) -> List[FaceBox]:
         """Prefer the tighter box for a confirmed nested duplicate."""
@@ -236,7 +279,9 @@ class FaceDetector:
             "far_region_faces": 0, "far_region_0_faces": 0, "far_region_1_faces": 0,
             "far_region_ms_total": 0.0,
             "browser_region_passes": 0, "browser_region_candidates": 0,
-            "browser_region_faces": 0, "browser_region_ms_total": 0.0,
+            "browser_region_rejected_small": 0, "browser_region_internal_duplicates": 0,
+            "browser_region_faces": 0, "browser_region_duplicates": 0,
+            "browser_region_center_rejected": 0, "browser_region_ms_total": 0.0,
         }
         # Always run full-frame detection
         full_faces = self._detect_single(bgr)

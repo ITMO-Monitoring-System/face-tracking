@@ -1,7 +1,7 @@
 """Estimate a translation shared across a browser camera frame."""
 
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import cv2
 import numpy as np
@@ -11,6 +11,31 @@ class CameraShift(TypedDict):
     from_input_sequence: int
     dx: float
     dy: float
+
+
+MotionStatus = Literal["reset", "lost", "stationary", "motion"]
+Region = tuple[float, float, float, float]
+
+
+class BrowserRegion:
+    """Keep the per-socket crop in fractional coordinates until extraction."""
+
+    def __init__(self, initial: Region) -> None:
+        self._initial = self._current = initial
+        self._lost = 0
+
+    def update(self, status: MotionStatus, shift: CameraShift | None) -> Region:
+        self._lost = self._lost + 1 if status == "lost" else 0
+        # Freeze briefly on weak texture. After three lost pairs (600 ms at
+        # 5 FPS), stop integrating from an unknown position and start over.
+        if status == "reset" or self._lost >= 3:
+            self._current = self._initial
+        elif status == "motion" and shift is not None:
+            x, y, w, h = self._current
+            x = max(0., min(1. - w, x + shift["dx"]))
+            y = max(0., min(1. - h, y + shift["dy"]))
+            self._current = x, y, w, h
+        return self._current
 
 
 @dataclass(frozen=True)
@@ -86,7 +111,10 @@ def _common_translation(previous: np.ndarray, current: np.ndarray) -> tuple[floa
     height, width = previous.shape
     dx, dy = np.median(shifts[agrees], axis=0)
     dx, dy = float(dx) / width, float(dy) / height
-    if not 0.004 <= float(np.hypot(dx, dy)) <= 0.12:
+    distance = float(np.hypot(dx, dy))
+    if distance < 0.004:
+        return 0., 0.
+    if not distance <= 0.12:
         return None
     return dx, dy
 
@@ -96,8 +124,14 @@ class BrowserCameraShift:
 
     def __init__(self) -> None:
         self._previous: _Sample | None = None
+        self._last_shift: CameraShift | None = None
+        self.status: MotionStatus = "reset"
+        self.projection: CameraShift | None = None
 
     def estimate(self, image: np.ndarray, input_sequence: int, timestamp: float) -> CameraShift | None:
+        self.status = "reset"
+        previous_shift = self._last_shift
+        self._last_shift = self.projection = None
         height, width = image.shape[:2]
         frame_wh = (width, height)
         previous = self._previous
@@ -115,9 +149,23 @@ class BrowserCameraShift:
                     frame_wh != previous.frame_wh or not 0 <= timestamp - previous.timestamp <= _MAX_FRAME_GAP_SECONDS):
                 return None
             shift = _common_translation(previous.gray, gray)
+            if shift is None:
+                # Strong appearance changes without coherent translation (e.g.
+                # abrupt zoom or cut) invalidate the old position immediately.
+                # Textureless pairs cannot establish a cut; report lost support.
+                if (previous.gray.std() < 2 or gray.std() < 2 or
+                        cv2.matchTemplate(previous.gray, gray, cv2.TM_CCOEFF_NORMED)[0, 0] >= 0.8):
+                    self.status = "lost"
+                return None
         except cv2.error:
             self._previous = None
             return None
-        if shift is None:
+        if shift == (0., 0.):
+            self.status = "stationary"
             return None
-        return {"from_input_sequence": previous.input_sequence, "dx": shift[0], "dy": shift[1]}
+        self.status = "motion"
+        self._last_shift = {"from_input_sequence": previous.input_sequence, "dx": shift[0], "dy": shift[1]}
+        # A reversal still moves the crop, but extrapolation is unsafe on that pair.
+        if previous_shift is None or shift[0] * previous_shift["dx"] + shift[1] * previous_shift["dy"] > 0:
+            self.projection = self._last_shift
+        return self._last_shift

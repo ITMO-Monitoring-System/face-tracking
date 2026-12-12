@@ -33,12 +33,14 @@ def parse_far_detect_regions(raw: str) -> list[tuple[float, float, float, float]
     return [_parse_detect_region(region, "FAR_DETECT_REGIONS") for region in regions]
 
 
-def parse_browser_detect_region(raw: str) -> tuple[float, float, float, float] | None:
+def parse_browser_detect_region(
+    raw: str, *, env_name: str = "BROWSER_DETECT_REGION",
+) -> tuple[float, float, float, float] | None:
     try:
         region = json.loads(raw.strip() or "[]")
     except ValueError as exc:
-        raise ValueError("BROWSER_DETECT_REGION must be [] or a JSON [x,y,w,h] array") from exc
-    return None if region == [] else _parse_detect_region(region, "BROWSER_DETECT_REGION")
+        raise ValueError(f"{env_name} must be [] or a JSON [x,y,w,h] array") from exc
+    return None if region == [] else _parse_detect_region(region, env_name)
 
 
 class Settings:
@@ -103,10 +105,20 @@ class Settings:
     far_detect_regions = parse_far_detect_regions(os.getenv("FAR_DETECT_REGIONS", "[]"))
     # Optional normalized browser-only crop for a single short-range pass.
     browser_detect_region = parse_browser_detect_region(os.getenv("BROWSER_DETECT_REGION", "[]"))
+    # Optional normalized bounds for the centers of new detections from that pass.
+    browser_detect_center_region = parse_browser_detect_region(
+        os.getenv("BROWSER_DETECT_CENTER_REGION", "[]"), env_name="BROWSER_DETECT_CENTER_REGION",
+    )
+    browser_detect_follow_camera: bool = os.getenv("BROWSER_DETECT_FOLLOW_CAMERA", "false").strip().lower() in {
+        "1", "true", "yes", "y", "on",
+    }
     # Ограничение FPS захвата камеры (0 = без ограничений)
     camera_target_fps: int = int(os.getenv("CAMERA_TARGET_FPS", "0"))
     # Experimental browser overlay hint, independent of tracking and recognition.
     browser_camera_shift_enabled: bool = os.getenv("BROWSER_CAMERA_SHIFT_ENABLED", "false").strip().lower() in {
+        "1", "true", "yes", "y", "on",
+    }
+    browser_fresh_projection_enabled: bool = os.getenv("BROWSER_FRESH_PROJECTION_ENABLED", "false").strip().lower() in {
         "1", "true", "yes", "y", "on",
     }
 

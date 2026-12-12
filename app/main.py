@@ -30,7 +30,7 @@ from starlette.websockets import WebSocketState
 
 from .crop_queue import CropQueue, EarlyAttemptBudget
 from .camera import CameraWorker
-from .camera_shift import BrowserCameraShift
+from .camera_shift import BrowserCameraShift, BrowserRegion, Region
 from .config import settings
 from .detector import FaceBox, FaceDetector
 from .rabbitmq import FacePublisher
@@ -69,6 +69,7 @@ detector = FaceDetector(
     tile_every_n_frames=settings.tile_detect_every_n_frames,
     far_regions=settings.far_detect_regions,
     browser_region=settings.browser_detect_region,
+    browser_center_region=settings.browser_detect_center_region,
 )
 
 camera = CameraWorker(
@@ -107,6 +108,7 @@ def _detect_faces(frame: np.ndarray) -> list[FaceBox]:
 def _detect_browser_faces(
     frame: np.ndarray, recent_tracks: list[Track] | None, roi_after_id: int,
     metrics: dict[str, int | float] | None = None, *, frame_number: int | None = None,
+    region: Region | None = None,
 ) -> tuple[list[FaceBox], int]:
     # Keep full-frame, tile and local passes under the same lock, even on cancellation.
     measured = metrics if metrics is not None else {}
@@ -114,7 +116,7 @@ def _detect_browser_faces(
         started = time.perf_counter()
         try:
             faces = detector.detect(frame, frame_number=frame_number)
-            faces = detector.detect_browser_region(frame, faces)
+            faces = detector.detect_browser_region(frame, faces, region=region)
             measured.update(detector.last_detection_stats)
             measured.update(roi_attempts=0, roi_accepted=0, roi_rejected=0,
                             roi_skipped_tiles=0, roi_skipped_no_recent_track=0,
@@ -745,6 +747,7 @@ async def ws_stream(ws: WebSocket) -> None:
              "frames_without_face": 0, "binary_messages_received": 0, "binary_bytes_received": 0,
              "frames_decoded": 0, "decode_errors": 0, "decode_ms_total": 0.0, "decode_ms_max": 0.0,
              "detection_ms_total": 0.0, "detection_ms_max": 0.0, "detection_cancelled": 0, "detection_errors": 0,
+             "camera_motion_samples": 0, "camera_motion_ms_total": 0.0, "camera_motion_ms_max": 0.0,
              "full_frame_frames": 0, "full_frame_faces": 0, "full_frame_empty_frames": 0,
              "tile_frames": 0, "tile_only_frames": 0, "tile_empty_frames": 0,
              "tile_candidates": 0, "tile_rejected_small": 0, "duplicates_merged": 0,
@@ -755,7 +758,9 @@ async def ws_stream(ws: WebSocket) -> None:
              "far_region_candidates": 0, "far_region_faces": 0, "far_region_0_faces": 0,
              "far_region_1_faces": 0, "far_region_ms_total": 0.0,
              "browser_region_passes": 0, "browser_region_candidates": 0,
-             "browser_region_faces": 0, "browser_region_ms_total": 0.0}
+             "browser_region_rejected_small": 0, "browser_region_internal_duplicates": 0,
+             "browser_region_faces": 0, "browser_region_duplicates": 0,
+             "browser_region_center_rejected": 0, "browser_region_ms_total": 0.0}
     totals = dict(stats)
     stream_started = asyncio.get_running_loop().time()
     window_started = stream_started
@@ -924,7 +929,11 @@ async def ws_stream(ws: WebSocket) -> None:
         detection: _BrowserDetection | None = None
         roi_after_id = 0
         processed_frame_number = 0
-        camera_shift = BrowserCameraShift() if settings.browser_camera_shift_enabled else None
+        region = settings.browser_detect_region
+        window = BrowserRegion(region) if region is not None and settings.browser_detect_follow_camera else None
+        send_shift = settings.browser_camera_shift_enabled
+        send_projection = settings.browser_fresh_projection_enabled
+        camera_shift = BrowserCameraShift() if window is not None or send_shift or send_projection else None
         while run_accepts_frames():
             frame = browser_frame
             now = loop.time()
@@ -946,10 +955,21 @@ async def ws_stream(ws: WebSocket) -> None:
                 processed_frame_number += 1
                 recent = frame_tracker.recent_tracks(ts=frame.ts) if stream_tracker is not None else None
                 measured: dict[str, int | float] = {}
+                shift = None
                 try:
+                    if camera_shift is not None:
+                        motion_started = time.perf_counter()
+                        shift = await asyncio.to_thread(camera_shift.estimate, frame.image, frame.input_sequence, frame.ts)
+                        if not run_accepts_frames():
+                            return
+                        motion_ms = (time.perf_counter() - motion_started) * 1000
+                        measured.update(camera_motion_samples=1, camera_motion_ms_total=motion_ms,
+                                        camera_motion_ms_max=motion_ms)
+                        if window is not None:
+                            region = window.update(camera_shift.status, shift)
                     faces, roi_after_id = await asyncio.to_thread(
                         _detect_browser_faces, frame.image, recent, roi_after_id, measured,
-                        frame_number=processed_frame_number,
+                        frame_number=processed_frame_number, region=region,
                     )
                 except asyncio.CancelledError:
                     count(detection_cancelled=1)
@@ -985,12 +1005,10 @@ async def ws_stream(ws: WebSocket) -> None:
                     ],
                     "frame_wh": [w_frame, h_frame],
                 }
-                if camera_shift is not None:
-                    shift = await asyncio.to_thread(camera_shift.estimate, frame.image, frame.input_sequence, frame.ts)
-                    if not run_accepts_frames():
-                        return
-                    if shift is not None:
-                        payload["camera_shift"] = shift
+                if send_shift and shift is not None:
+                    payload["camera_shift"] = shift
+                if send_projection and camera_shift is not None and camera_shift.projection is not None:
+                    payload["camera_projection"] = camera_shift.projection
                 await send(payload)
 
             face_count = len(detection.faces)
