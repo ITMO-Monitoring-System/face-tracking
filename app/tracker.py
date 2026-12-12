@@ -8,7 +8,9 @@
 
 from __future__ import annotations
 
+import math
 import time
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from threading import Lock
 from typing import List
@@ -37,6 +39,15 @@ def _iou(a: FaceBox, b: FaceBox) -> float:
     if union <= 0:
         return 0.0
     return float(inter) / float(union)
+
+
+def _nearby_at_similar_scale(a: FaceBox, b: FaceBox) -> bool:
+    w, h = min(a.w, b.w), min(a.h, b.h)
+    if w <= 0 or h <= 0 or max(a.w, b.w) > 1.5 * w or max(a.h, b.h) > 1.5 * h:
+        return False
+    dx = (a.x - b.x) + (a.w - b.w) / 2
+    dy = (a.y - b.y) + (a.h - b.h) / 2
+    return math.hypot(dx / w, dy / h) <= 0.65
 
 
 @dataclass
@@ -70,6 +81,7 @@ class IoUTracker:
     - iou_threshold: минимальная IoU для матчинга bbox с существующим треком (0..1).
     - republish_interval: сек между повторными публикациями одного трека (после успеха).
     - max_age: сек без видимости до удаления трека из памяти.
+    - fallback_max_age: сек для восстановления недавно виденного трека при небольшом смещении.
     """
 
     def __init__(
@@ -77,10 +89,12 @@ class IoUTracker:
         iou_threshold: float = 0.3,
         republish_interval: float = 30.0,
         max_age: float = 5.0,
+        fallback_max_age: float | None = None,
     ) -> None:
         self._iou = float(iou_threshold)
         self._republish = float(republish_interval)
         self._max_age = float(max_age)
+        self._fallback_max_age = fallback_max_age
         self._tracks: dict[int, Track] = {}
         self._next_id: int = 1
         self._lock = Lock()
@@ -95,7 +109,7 @@ class IoUTracker:
             for tid in expired:
                 del self._tracks[tid]
 
-            assigned = self._assign(faces)
+            assigned = self._assign(faces, now)
             for index, face in enumerate(faces):
                 tid = assigned.get(index)
                 if tid is None:
@@ -119,7 +133,7 @@ class IoUTracker:
 
         return results
 
-    def _assign(self, faces: List[FaceBox]) -> dict[int, int]:
+    def _assign(self, faces: List[FaceBox], now: float) -> dict[int, int]:
         if not faces or not self._tracks:
             return {}
         tracks = list(self._tracks.values())
@@ -133,7 +147,25 @@ class IoUTracker:
         pair_weight = min(len(faces), len(tracks)) + 1
         scores = np.where(eligible, pair_weight + overlaps, 0)
         rows, cols = linear_sum_assignment(scores, maximize=True)
-        return {ordered[row][0]: tracks[col].id for row, col in zip(rows, cols) if eligible[row, col]}
+        assigned = {ordered[row][0]: tracks[col].id for row, col in zip(rows, cols) if eligible[row, col]}
+        if self._fallback_max_age is not None:
+            used_ids = set(assigned.values())
+            recent = [(col, track) for col, track in enumerate(tracks)
+                      if track.last_seen_ts <= now <= track.last_seen_ts + self._fallback_max_age]
+            by_detection: Counter[int] = Counter()
+            by_track: Counter[int] = Counter()
+            fallback_pairs = []
+            for row, (index, face) in enumerate(ordered):
+                for col, track in recent:
+                    fallback_eligible = overlaps[row, col] >= 0.10 and _nearby_at_similar_scale(face, track.bbox)
+                    if eligible[row, col] or fallback_eligible:
+                        by_detection[index] += 1
+                        by_track[track.id] += 1
+                    if fallback_eligible and index not in assigned and track.id not in used_ids:
+                        fallback_pairs.append((index, track.id))
+            assigned.update((index, track_id) for index, track_id in fallback_pairs
+                            if by_detection[index] == 1 and by_track[track_id] == 1)
+        return assigned
 
     def _can_publish(self, track: Track, now: float, frame_sequence: int | None = None) -> bool:
         if track.publishing or (frame_sequence is not None and frame_sequence == track.last_published_sequence):

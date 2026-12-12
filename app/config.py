@@ -13,6 +13,16 @@ except Exception:
     _camera_sources_parsed = []
 
 
+def _parse_detect_region(region, env_name: str) -> tuple[float, float, float, float]:
+    if (not isinstance(region, list) or len(region) != 4 or
+            any(type(value) not in (int, float) or not math.isfinite(value) for value in region)):
+        raise ValueError(f"{env_name} needs finite [x,y,w,h] values")
+    x, y, w, h = region
+    if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > 1 or y + h > 1:
+        raise ValueError(f"{env_name} must fit inside the normalized frame")
+    return float(x), float(y), float(w), float(h)
+
+
 def parse_far_detect_regions(raw: str) -> list[tuple[float, float, float, float]]:
     try:
         regions = json.loads(raw)
@@ -20,16 +30,15 @@ def parse_far_detect_regions(raw: str) -> list[tuple[float, float, float, float]
         raise ValueError("FAR_DETECT_REGIONS must be a JSON list") from exc
     if not isinstance(regions, list) or len(regions) > 2:
         raise ValueError("FAR_DETECT_REGIONS accepts at most two regions")
-    result = []
-    for region in regions:
-        if (not isinstance(region, list) or len(region) != 4 or
-                any(type(value) not in (int, float) or not math.isfinite(value) for value in region)):
-            raise ValueError("FAR_DETECT_REGIONS needs finite [x,y,w,h] values")
-        x, y, w, h = region
-        if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > 1 or y + h > 1:
-            raise ValueError("FAR_DETECT_REGIONS must fit inside the normalized frame")
-        result.append(tuple(float(value) for value in region))
-    return result
+    return [_parse_detect_region(region, "FAR_DETECT_REGIONS") for region in regions]
+
+
+def parse_browser_detect_region(raw: str) -> tuple[float, float, float, float] | None:
+    try:
+        region = json.loads(raw.strip() or "[]")
+    except ValueError as exc:
+        raise ValueError("BROWSER_DETECT_REGION must be [] or a JSON [x,y,w,h] array") from exc
+    return None if region == [] else _parse_detect_region(region, "BROWSER_DETECT_REGION")
 
 
 class Settings:
@@ -92,8 +101,14 @@ class Settings:
     tile_detect_every_n_frames: int = int(os.getenv("TILE_DETECT_EVERY_N_FRAMES", "3"))
     # Experimental; keep disabled until a labelled classroom clip validates it.
     far_detect_regions = parse_far_detect_regions(os.getenv("FAR_DETECT_REGIONS", "[]"))
+    # Optional normalized browser-only crop for a single short-range pass.
+    browser_detect_region = parse_browser_detect_region(os.getenv("BROWSER_DETECT_REGION", "[]"))
     # Ограничение FPS захвата камеры (0 = без ограничений)
     camera_target_fps: int = int(os.getenv("CAMERA_TARGET_FPS", "0"))
+    # Experimental browser overlay hint, independent of tracking and recognition.
+    browser_camera_shift_enabled: bool = os.getenv("BROWSER_CAMERA_SHIFT_ENABLED", "false").strip().lower() in {
+        "1", "true", "yes", "y", "on",
+    }
 
     # IoU-tracker между кадрами: один человек публикуется в RabbitMQ не чаще, чем
     # tracker_republish_interval секунд. Отключение — фильтрация снимается, все

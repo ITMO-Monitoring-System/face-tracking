@@ -59,6 +59,7 @@ class FaceDetector:
         tile_min_face_px: int = 20,
         tile_every_n_frames: int = 1,
         far_regions: list[tuple[float, float, float, float]] | None = None,
+        browser_region: tuple[float, float, float, float] | None = None,
     ):
         self._min_confidence = float(min_confidence)
         self._model_selection = int(model_selection)
@@ -70,6 +71,7 @@ class FaceDetector:
         self._tile_min_face_px = tile_min_face_px
         self._tile_every_n_frames = max(1, tile_every_n_frames)
         self._far_regions = tuple(far_regions or ())
+        self._browser_region = browser_region
         self._frame_counter = 0
         self._last_detection_used_tiles = False
         self.last_detection_stats: dict[str, int | float] = {}
@@ -79,12 +81,17 @@ class FaceDetector:
             model_selection=self._model_selection,
             min_detection_confidence=self._min_confidence,
         )
+        self._browser_region_detector = (
+            _mp_face.FaceDetection(model_selection=0, min_detection_confidence=0.50)
+            if browser_region is not None else None
+        )
 
-    def _detect_single(self, bgr: np.ndarray) -> List[FaceBox]:
+    def _detect_single(self, bgr: np.ndarray, *, model=None) -> List[FaceBox]:
         """Run MediaPipe on a single image region."""
         h_img, w_img = bgr.shape[:2]
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-        results = self._detector.process(rgb)
+        engine = self._detector if model is None else model
+        results = engine.process(rgb)
 
         faces: List[FaceBox] = []
         if not results.detections:
@@ -103,6 +110,34 @@ class FaceDetector:
                 faces.append(FaceBox(x, y, fw, fh, landmarks))
 
         return faces
+
+    def detect_browser_region(self, bgr: np.ndarray, faces: List[FaceBox]) -> List[FaceBox]:
+        """Merge one short-range pass on the configured browser crop into the current detections."""
+        if self._browser_region is None:
+            return faces
+
+        h, w = bgr.shape[:2]
+        rx, ry, rw, rh = self._browser_region
+        x1, y1 = round(rx * w), round(ry * h)
+        x2, y2 = round((rx + rw) * w), round((ry + rh) * h)
+        if x1 >= x2 or y1 >= y2:
+            return faces
+
+        started = time.perf_counter()
+        candidates = self._detect_single(bgr[y1:y2, x1:x2], model=self._browser_region_detector)
+        stats = self.last_detection_stats
+        stats["model_passes"] += 1
+        stats.update(browser_region_passes=1, browser_region_candidates=len(candidates),
+                     browser_region_faces=0, browser_region_ms_total=(time.perf_counter() - started) * 1000)
+        region_faces = [face.translated(x1, y1) for face in candidates if min(face.w, face.h) >= 20]
+        if not region_faces:
+            return faces
+
+        merged = self.merge_faces(faces + region_faces, require_matching_landmarks=True)
+        region_ids = {id(face) for face in region_faces}
+        stats["browser_region_faces"] = sum(id(face) in region_ids for face in merged)
+        stats["duplicates_merged"] += len(faces) + len(region_faces) - len(merged)
+        return merged
 
     @staticmethod
     def _intersection(a: FaceBox, b: FaceBox) -> int:
@@ -200,6 +235,8 @@ class FaceDetector:
             "far_region_frames": 0, "far_region_passes": 0, "far_region_candidates": 0,
             "far_region_faces": 0, "far_region_0_faces": 0, "far_region_1_faces": 0,
             "far_region_ms_total": 0.0,
+            "browser_region_passes": 0, "browser_region_candidates": 0,
+            "browser_region_faces": 0, "browser_region_ms_total": 0.0,
         }
         # Always run full-frame detection
         full_faces = self._detect_single(bgr)

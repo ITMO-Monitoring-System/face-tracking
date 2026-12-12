@@ -30,6 +30,7 @@ from starlette.websockets import WebSocketState
 
 from .crop_queue import CropQueue, EarlyAttemptBudget
 from .camera import CameraWorker
+from .camera_shift import BrowserCameraShift
 from .config import settings
 from .detector import FaceBox, FaceDetector
 from .rabbitmq import FacePublisher
@@ -67,6 +68,7 @@ detector = FaceDetector(
     tile_min_face_px=settings.tile_detect_min_face_px,
     tile_every_n_frames=settings.tile_detect_every_n_frames,
     far_regions=settings.far_detect_regions,
+    browser_region=settings.browser_detect_region,
 )
 
 camera = CameraWorker(
@@ -112,6 +114,7 @@ def _detect_browser_faces(
         started = time.perf_counter()
         try:
             faces = detector.detect(frame, frame_number=frame_number)
+            faces = detector.detect_browser_region(frame, faces)
             measured.update(detector.last_detection_stats)
             measured.update(roi_attempts=0, roi_accepted=0, roi_rejected=0,
                             roi_skipped_tiles=0, roi_skipped_no_recent_track=0,
@@ -705,6 +708,7 @@ async def ws_stream(ws: WebSocket) -> None:
         iou_threshold=settings.tracker_iou_threshold,
         republish_interval=settings.tracker_republish_interval,
         max_age=settings.tracker_max_age,
+        fallback_max_age=0.6,
     )
     # Display IDs remain available when publication filtering is disabled.
     stream_tracker = frame_tracker if settings.tracker_enabled and not publish_full_frame else None
@@ -749,7 +753,9 @@ async def ws_stream(ws: WebSocket) -> None:
              "roi_skipped_no_missing_track": 0, "roi_skipped_disabled": 0,
              "model_passes": 0, "far_region_frames": 0, "far_region_passes": 0,
              "far_region_candidates": 0, "far_region_faces": 0, "far_region_0_faces": 0,
-             "far_region_1_faces": 0, "far_region_ms_total": 0.0}
+             "far_region_1_faces": 0, "far_region_ms_total": 0.0,
+             "browser_region_passes": 0, "browser_region_candidates": 0,
+             "browser_region_faces": 0, "browser_region_ms_total": 0.0}
     totals = dict(stats)
     stream_started = asyncio.get_running_loop().time()
     window_started = stream_started
@@ -918,6 +924,7 @@ async def ws_stream(ws: WebSocket) -> None:
         detection: _BrowserDetection | None = None
         roi_after_id = 0
         processed_frame_number = 0
+        camera_shift = BrowserCameraShift() if settings.browser_camera_shift_enabled else None
         while run_accepts_frames():
             frame = browser_frame
             now = loop.time()
@@ -961,7 +968,7 @@ async def ws_stream(ws: WebSocket) -> None:
 
                 # Браузер рисует нормализованные рамки поверх собственного видео.
                 h_frame, w_frame = frame.image.shape[:2]
-                await send({
+                payload = {
                     "type": "faces",
                     "input_sequence": frame.input_sequence,
                     "ts": frame.ts,
@@ -977,7 +984,14 @@ async def ws_stream(ws: WebSocket) -> None:
                         for tracked in tracked_faces
                     ],
                     "frame_wh": [w_frame, h_frame],
-                })
+                }
+                if camera_shift is not None:
+                    shift = await asyncio.to_thread(camera_shift.estimate, frame.image, frame.input_sequence, frame.ts)
+                    if not run_accepts_frames():
+                        return
+                    if shift is not None:
+                        payload["camera_shift"] = shift
+                await send(payload)
 
             face_count = len(detection.faces)
             current_time = loop.time()

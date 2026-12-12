@@ -5,7 +5,7 @@ import unittest
 from contextlib import asynccontextmanager
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import cv2
 import numpy as np
@@ -151,6 +151,37 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         metadata, = self.published_metadata()
         self.assertEqual((metadata["frame_sequence"], metadata["ts"]), (1, detected["ts"]))
 
+    async def test_missed_face_recovers_id_and_only_crops_the_current_frame(self):
+        first_box = FaceBox(12, 12, 20, 20)
+        moved_box = first_box.translated(12, 0)
+        self.detect.side_effect = [[first_box], [], [moved_box]]
+        async with self.connect() as socket:
+            await socket.frame(shade=20)
+            first = await self.receive(socket, "faces")
+            self.assertEqual((await self.recognize(socket))["published"], 1)
+
+            self.frame_ts = 100.2
+            await socket.frame(shade=40)
+            empty = await self.receive(socket, "faces")
+            self.assertEqual(empty["tracks"], [])
+            self.assertEqual((await self.recognize(socket))["published"], 0)
+            self.publish.assert_awaited_once()
+
+            self.frame_ts = 100.55
+            await socket.frame(shade=60)
+            moved = await self.receive(socket, "faces")
+            self.assertEqual(moved["tracks"], [{"id": first["tracks"][0]["id"], "bbox": moved["faces"][0]}])
+            self.assertEqual((await self.recognize(socket))["published"], 1)
+            self.assertEqual((await self.recognize(socket))["published"], 1)
+
+        metadata = self.published_metadata()
+        self.assertEqual([m["frame_sequence"] for m in metadata], [1, 3])
+        self.assertEqual([m["track_id"] for m in metadata], [first["tracks"][0]["id"]] * 2)
+        self.assertEqual(metadata[1]["original_bbox"], [24, 12, 20, 20])
+        jpeg = self.publish.await_args.args[1]
+        decoded = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        self.assertAlmostEqual(float(decoded.mean()), 60, delta=2)
+
     async def test_newest_frame_replaces_pending_frames_and_serves_waiting_command(self):
         first_started, release_first = Event(), Event()
 
@@ -249,6 +280,51 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((await self.recognize(socket))["published"], 0)
                         self.assertEqual(passes.count(shade), 9 if frame % 2 == 0 else 1)
             self.assertEqual(main.detector._frame_counter, 0)
+
+    async def test_tiles_on_every_frame_skip_rois_and_far_regions(self):
+        with patch.multiple(main.detector, _tile_enabled=True, _tile_rows=2, _tile_cols=4,
+                            _tile_every_n_frames=1, _frame_counter=0, _far_regions=((0., 0., .5, .5),)), \
+                patch.object(main.detector, "detect", wraps=FaceDetector.detect.__get__(main.detector)), \
+                patch.object(main.detector, "_detect_single", side_effect=[[self.face]] + [[]] * 26) as passes:
+            async with self.connect() as socket:
+                for ts in (100, 100.2, 100.4):
+                    self.frame_ts = ts
+                    await socket.frame()
+                    await self.receive(socket, "faces")
+        summary, = [call.kwargs for call in self.log.call_args_list if call.args[0] == "camera_frame_counts"]
+        self.assertEqual(summary["frames_processed"], 3)
+        self.assertEqual(summary["tile_frames"], summary["frames_processed"])
+        self.assertEqual(summary["roi_attempts"], 0)
+        self.assertEqual(summary["far_region_passes"], 0)
+        self.assertEqual(summary["browser_region_passes"], 0)
+        self.assertEqual(passes.call_count, 27)
+
+    async def test_fixed_browser_region_counts_one_extra_pass_per_processed_frame(self):
+        region_model = object()
+
+        def detect_single(image, *, model=None):
+            return [self.face] if model is region_model else []
+
+        with patch.multiple(main.detector, _tile_enabled=True, _tile_rows=2, _tile_cols=4,
+                            _tile_every_n_frames=1, _browser_region=(0., 0., .5, .5),
+                            _browser_region_detector=region_model), \
+                patch.object(main.detector, "detect", wraps=FaceDetector.detect.__get__(main.detector)), \
+                patch.object(main.detector, "_detect_single", side_effect=detect_single) as passes:
+            async with self.connect() as socket:
+                for ts in (100, 100.2, 100.4):
+                    self.frame_ts = ts
+                    await socket.frame()
+                    response = await self.receive(socket, "faces")
+                    self.assertEqual(len(response["tracks"]), 1)
+        summary, = [call.kwargs for call in self.log.call_args_list if call.args[0] == "camera_frame_counts"]
+        self.assertTrue(summary["final_window"])
+        self.assertEqual(summary["frames_processed"], 3)
+        self.assertEqual(summary["model_passes"], 30)
+        self.assertEqual(summary["browser_region_passes"], 3)
+        self.assertEqual(summary["browser_region_candidates"], 3)
+        self.assertEqual(summary["browser_region_faces"], 3)
+        self.assertGreater(summary["browser_region_ms_total"], 0)
+        self.assertEqual(passes.call_count, 30)
 
     async def test_manual_and_auto_share_one_publication_during_inference_and_publish(self):
         self.enterContext(patch.multiple(main.settings, auto_publish_interval=0.01, tracker_enabled=False))
@@ -1011,6 +1087,84 @@ class LocalDetectorTest(unittest.TestCase):
                 expected = {8: 2, 0: 1} if candidates[0].x == 8 else {6: 1, 13: 2}
                 self.assertEqual(ids, expected)
 
+    def test_tracker_recovers_two_recent_neighbors_independently_of_order(self):
+        boxes = [FaceBox(20, y, 20, 20) for y in (20, 42)]
+        moved = [box.translated(12, 0) for box in boxes]
+        for order in (moved, moved[::-1]):
+            tracker = IoUTracker(fallback_max_age=0.6)
+            tracker.update(boxes, ts=100)
+            tracker.mark_published([1, 2], ts=100, frame_sequence=1)
+            self.assertEqual(tracker.update([], ts=100.2), [])
+
+            recovered = tracker.update(order, ts=100.4)
+            self.assertEqual({item.face.y: item.track_id for item in recovered}, {20: 1, 42: 2})
+            self.assertTrue(all(not item.should_publish for item in recovered))
+            tracks = tracker.recent_tracks(ts=100.4)
+            self.assertEqual([track.bbox for track in tracks], moved)
+            self.assertEqual([track.last_published_sequence for track in tracks], [1, 1])
+
+    def test_tracker_fallback_rejects_ambiguity_in_either_direction(self):
+        box = FaceBox(20, 20, 20, 20)
+        neighbors = [box.translated(-12, 0), box.translated(12, 0)]
+        for previous, incoming in ((neighbors, [box]), ([box], neighbors)):
+            for order in (incoming, incoming[::-1]):
+                tracker = IoUTracker(fallback_max_age=0.6)
+                tracker.update(previous, ts=100)
+                self.assertEqual([item.track_id for item in tracker.update(order, ts=100.4)],
+                                 list(range(len(previous) + 1, len(previous) + len(incoming) + 1)))
+
+    def test_tracker_fallback_counts_candidates_already_matched_by_iou(self):
+        first = FaceBox(20, 20, 20, 20)
+        second = first.translated(24, 0)
+        for previous, incoming in (
+            # The unmatched detection can belong to either recent track.
+            ([first, second], [first, first.translated(12, 0)]),
+            # The unmatched track can belong to either incoming detection.
+            ([first, first.translated(12, 0)], [first, second]),
+        ):
+            for order in (incoming, incoming[::-1]):
+                tracker = IoUTracker(fallback_max_age=0.6)
+                tracker.update(previous, ts=100)
+                matched = tracker.update(order, ts=100.4)
+                self.assertEqual({item.face.x: item.track_id for item in matched},
+                                 {first.x: 1, incoming[1].x: 3})
+
+    def test_tracker_fallback_counts_strong_candidates_even_when_scale_differs(self):
+        a = FaceBox(40, 40, 20, 20)
+        b = FaceBox(48, 48, 24, 24)
+        c = FaceBox(32, 40, 20, 20)
+        d = FaceBox(34, 34, 32, 32)
+        for previous, incoming in (([a, b], [c, d]), ([c, d], [a, b])):
+            for order in (incoming, incoming[::-1]):
+                with self.subTest(previous=previous, order=order):
+                    tracker = IoUTracker(fallback_max_age=0.6)
+                    tracker.update(previous, ts=100)
+                    tracker.mark_published([2], ts=100, frame_sequence=1)
+                    self.assertFalse(tracker.can_publish(2, ts=100.4, frame_sequence=2))
+
+                    matched = {item.face.x: item for item in tracker.update(order, ts=100.4)}
+                    self.assertEqual(matched[incoming[0].x].track_id, 1)
+                    fresh = matched[incoming[1].x]
+                    self.assertEqual(fresh.track_id, 3)
+                    self.assertTrue(fresh.should_publish)
+                    self.assertTrue(tracker.can_publish(fresh.track_id, ts=100.4, frame_sequence=2))
+
+    def test_tracker_fallback_rejects_stale_tracks_jumps_and_scale_changes(self):
+        box = FaceBox(20, 20, 20, 20)
+        for incoming, age in (
+            (box.translated(12, 0), .601),
+            (box.translated(10, 10), .4),
+            (FaceBox(11, 11, 38, 38), .4),
+        ):
+            with self.subTest(incoming=incoming, age=age):
+                tracker = IoUTracker(fallback_max_age=0.6)
+                tracker.update([box], ts=100)
+                self.assertEqual(tracker.update([incoming], ts=100 + age)[0].track_id, 2)
+
+        default_tracker = IoUTracker()
+        default_tracker.update([box], ts=100)
+        self.assertEqual(default_tracker.update([box.translated(12, 0)], ts=100.4)[0].track_id, 2)
+
     def test_overlapping_faces_with_distinct_landmarks_survive_both_orders(self):
         neighbor = PRIMARY.translated(12, 0)
         self.assertGreater(main.detector._iou(PRIMARY, neighbor), main.detector._tile_nms_iou)
@@ -1166,3 +1320,85 @@ class FarRegionsTest(unittest.TestCase):
                 for _ in range(12):
                     main._detect_browser_faces(image, [], 0)
                 self.assertEqual(detect.call_count, expected)
+
+
+class BrowserDetectRegionTest(unittest.TestCase):
+    def test_validate_one_optional_normalized_region(self):
+        from app.config import parse_browser_detect_region
+
+        self.assertIsNone(parse_browser_detect_region("[]"))
+        self.assertEqual(parse_browser_detect_region("[0.25, 0.125, 0.5, 0.75]"), (.25, .125, .5, .75))
+        for raw in ("invalid", "null", "{}", "[[0,0,1,1]]", "[0,0,0,1]", "[0.5,0,1,1]",
+                    "[0,-0.5,1,1]", "[true,0,1,1]", "[0,0,NaN,1]"):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                parse_browser_detect_region(raw)
+
+    def test_full_frame_and_tiles_use_one_model_without_opt_in(self):
+        full = SimpleNamespace(process=Mock(return_value=SimpleNamespace(detections=[])))
+        with patch("app.detector.mp.solutions.face_detection.FaceDetection", return_value=full) as factory:
+            detector = FaceDetector(tile_enabled=True, tile_cols=4, tile_rows=2)
+            measured = {}
+            with patch.object(main, "detector", detector):
+                main._detect_browser_faces(np.zeros((100, 200, 3), dtype=np.uint8), [], 0, measured)
+        factory.assert_called_once_with(model_selection=1, min_detection_confidence=.50)
+        self.assertEqual(full.process.call_count, 9)
+        self.assertEqual(measured["model_passes"], 9)
+        self.assertEqual(measured["browser_region_passes"], 0)
+
+    def test_browser_crop_uses_reused_short_model_and_translates_box_and_landmarks(self):
+        def result_box(width):
+            return SimpleNamespace(location_data=SimpleNamespace(
+                relative_bounding_box=SimpleNamespace(xmin=.25, ymin=.25, width=width, height=.25),
+                relative_keypoints=[SimpleNamespace(x=x, y=y)
+                                    for x, y in ((.3125, .3125), (.4375, .3125), (.375, .375))],
+            ))
+
+        full = SimpleNamespace(process=Mock(return_value=SimpleNamespace(detections=[])))
+        short = SimpleNamespace(process=Mock(return_value=SimpleNamespace(detections=[
+            result_box(.25), result_box(19 / 360),
+        ])))
+        region = (524 / 1920, 509 / 1080, 360 / 1920, 360 / 1080)
+        image = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        image[509:869, 524:884] = (32, 63, 95)
+        measured = {}
+        with patch("app.detector.mp.solutions.face_detection.FaceDetection", side_effect=[full, short]) as factory:
+            detector = FaceDetector(min_confidence=.75, tile_enabled=True, tile_cols=4, tile_rows=2,
+                                    browser_region=region)
+            detector.detect(image)  # Server-camera route remains on the original model.
+            with patch.object(main, "detector", detector):
+                faces, _ = main._detect_browser_faces(image, [], 0, measured)
+                main._detect_browser_faces(image, [], 0)
+        self.assertEqual([call.kwargs for call in factory.call_args_list], [
+            {"model_selection": 1, "min_detection_confidence": .75},
+            {"model_selection": 0, "min_detection_confidence": .50},
+        ])
+        self.assertEqual(full.process.call_count, 27)
+        self.assertEqual(short.process.call_count, 2)
+        crop = short.process.call_args.args[0]
+        self.assertEqual(crop.shape, (360, 360, 3))
+        self.assertTrue(np.all(crop == (95, 63, 32)))
+        self.assertEqual(faces, [FaceBox(614, 599, 90, 90, ((636.5, 621.5), (681.5, 621.5), (659, 644)))])
+        self.assertEqual(measured["model_passes"], 10)
+        self.assertEqual(measured["browser_region_candidates"], 2)
+        self.assertEqual(measured["browser_region_faces"], 1)
+
+    def test_merge_confirmed_region_duplicates_but_preserve_adjacent_faces(self):
+        detector = main.detector
+        neighbor = PRIMARY.translated(12, 0)
+        self.assertGreater(detector._iou(neighbor, PRIMARY), detector._tile_nms_iou)
+        region_model = object()
+
+        def detect_single(image, *, model=None):
+            if model is region_model:
+                return [face.translated(-50, -40) for face in (PRIMARY, PRIMARY, neighbor)]
+            return [NESTED_DUPLICATE, neighbor] if image.shape[:2] == (200, 200) else []
+
+        with patch.multiple(detector, _tile_enabled=True, _tile_rows=2, _tile_cols=4, _tile_every_n_frames=1,
+                            _browser_region=(.25, .2, .5, .5), _browser_region_detector=region_model), \
+                patch.object(detector, "_detect_single", side_effect=detect_single):
+            measured = {}
+            faces, _ = main._detect_browser_faces(np.zeros((200, 200, 3), dtype=np.uint8), [], 0, measured)
+        self.assertCountEqual(faces, [PRIMARY, neighbor])
+        self.assertEqual(measured["duplicates_merged"], 3)
+        self.assertEqual(measured["browser_region_candidates"], 3)
+        self.assertEqual(measured["browser_region_faces"], 1)
