@@ -123,6 +123,7 @@ class FacePublisher:
         expires_ms: int | None = None,
         message_ttl_ms: int | None = None,
         admitted: bool = True,
+        run_id: str | None = None,
     ) -> LectureBinding:
         if not self._exchange or not self._channel:
             raise RuntimeError("publisher not connected")
@@ -132,9 +133,11 @@ class FacePublisher:
                 raise RuntimeError("lecture_ending")
             existing = self._bindings.get(lecture_id)
             if existing:
+                if run_id is not None and run_id != existing.run_id:
+                    raise ValueError("lecture_run_changed")
                 return existing
 
-            run_id = str(uuid.uuid4())
+            run_id = run_id or str(uuid.uuid4())
             queue_name = f"{self._queue_name(lecture_id)}.{run_id}"
             routing_key = f"{self._routing_key(lecture_id)}.{run_id}"
 

@@ -31,13 +31,14 @@ from starlette.websockets import WebSocketState
 
 from .crop_queue import CropQueue, EarlyAttemptBudget
 from .camera import CameraWorker
+from .camera_telemetry import sender_stats
 from .camera_shift import BrowserCameraShift, BrowserRegion, Region
 from .config import settings
 from .detector import FaceBox, FaceDetector
 from .rabbitmq import FacePublisher, LectureBinding
 from .tracker import IoUTracker, Track, TrackedFace
 from .logging_utils import setup as setup_logging, event
-from .lecture_logging import control as control_lecture_archive
+from .lecture_logging import ArchiveInterrupted, active_runs as active_archives, control as control_lecture_archive
 
 setup_logging()
 
@@ -206,10 +207,16 @@ async def startup() -> None:
     app.state.http_client = httpx.AsyncClient(
         timeout=settings.connect_service_timeout_seconds,
     )
+    if settings.lecture_logging_socket:
+        app.state.archive_cleanup = asyncio.create_task(_reconcile_aborted_archives())
 
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
+    cleanup = getattr(app.state, "archive_cleanup", None)
+    if cleanup is not None:
+        cleanup.cancel()
+        await asyncio.gather(cleanup, return_exceptions=True)
     camera.stop()
     await publisher.close()
     client: httpx.AsyncClient | None = getattr(app.state, "http_client", None)
@@ -323,11 +330,41 @@ async def _wait_for_camera_frame(*, timeout_seconds: float) -> tuple[Any, float]
         await asyncio.sleep(0.05)
 
 
-async def _stop_archive_after_failed_start(lecture_id: str) -> None:
+async def _stop_archive_after_failed_start(lecture_id: str, run_id: str) -> bool:
     try:
-        await control_lecture_archive(settings.lecture_logging_socket, "stop", lecture_id)
+        await control_lecture_archive(settings.lecture_logging_socket, "stop", lecture_id, run_id=run_id)
+        return True
     except Exception as error:
         event("lecture_archive_rollback_failed", lecture_id, error_type=type(error).__name__)
+        return False
+
+
+async def _reconcile_aborted_archives() -> None:
+    # A crash can split a committed backend abort from its archive compensation.
+    # Only the durable, exact-run interruption permits automatic cleanup.
+    while True:
+        try:
+            await _check_aborted_archives()
+        except Exception as error:
+            event("archive_reconciliation_unavailable", error_type=type(error).__name__)
+        await asyncio.sleep(30)
+
+
+async def _check_aborted_archives() -> None:
+    base = settings.lecture_backend_url.rstrip("/")
+    for lecture_id, run_id in await active_archives(settings.lecture_logging_socket):
+        if publisher.lecture_binding(lecture_id) is not None:
+            continue
+        try:
+            response = await app.state.http_client.get(
+                f"{base}/api/service/lecture/{lecture_id}/runs/{run_id}/drain", timeout=3,
+            )
+            if response.status_code == 409:
+                data = response.json()
+                if data.get("drain_version") == 1 and data.get("state") == "interrupted":
+                    await _stop_archive_after_failed_start(lecture_id, run_id)
+        except (httpx.HTTPError, ValueError, AttributeError) as error:
+            event("archive_reconciliation_unavailable", lecture_id, error_type=type(error).__name__)
 
 
 @dataclass
@@ -354,7 +391,8 @@ async def _finish_failed_start_rollback(lecture_id: str, run_id: str) -> bool:
         await _notify_gallery_cleanup(lecture_id, run_id)
         if not await publisher.end_lecture(lecture_id, run_id=run_id):
             return False
-    await _stop_archive_after_failed_start(lecture_id)
+    if not await _stop_archive_after_failed_start(lecture_id, run_id):
+        return False
     _failed_start_rollbacks.pop(lecture_id, None)
     return True
 
@@ -525,9 +563,32 @@ async def lecture_run_state(numeric_id: Annotated[int, Depends(_owned_lecture_id
             raise unavailable
         if state == "running" and binding and publisher.is_lecture_ending(lecture_id):
             state = "stopping"
-        return {"lecture_id": numeric_id, "run_id": run_id, "state": state,
-                "cleanup_pending": state == "cleanup_pending",
-                "can_resume": bool(state == "running" and binding and binding.admitted)}
+        can_resume = bool(state == "running" and binding and binding.run_id == run_id and binding.admitted
+                          and lecture_id not in _failed_start_rollbacks and lecture_id not in _stop_attempts)
+
+    # Resume is a read-only inspect. Do not hold up stop if the socket is down.
+    archive_unavailable = False
+    if can_resume and settings.lecture_logging_socket:
+        try:
+            # Only this GET needs to fit the browser's shorter status check.
+            async with asyncio.timeout(3):
+                await control_lecture_archive(settings.lecture_logging_socket, "resume", lecture_id, run_id=run_id)
+        except (OSError, ArchiveInterrupted):
+            can_resume = False
+            archive_unavailable = True
+        except (ValueError, RuntimeError):
+            can_resume = False
+        # A concurrent stop or replacement invalidates even a temporary failure hint.
+        if (publisher.lecture_binding(lecture_id) is not binding or binding.run_id != run_id
+                or not binding.admitted or publisher.is_lecture_ending(lecture_id)
+                or lecture_id in _stop_attempts or lecture_id in _failed_start_rollbacks):
+            can_resume = False
+            archive_unavailable = False
+    result = {"lecture_id": numeric_id, "run_id": run_id, "state": state,
+              "cleanup_pending": state == "cleanup_pending", "can_resume": can_resume}
+    if archive_unavailable:
+        result["resume_block_reason"] = "archive_unavailable"
+    return result
 
 
 async def _request_drain(binding: LectureBinding) -> None:
@@ -567,8 +628,13 @@ async def _start_lecture(lecture_id: str, numeric_id: int, req: LectureStartRequ
             if not state or state.get("completed") is not True or state.get("cleanup_pending") is not False:
                 raise HTTPException(status_code=503, detail="Закрытие архива пока не подтверждено.")
             _archive_stops_pending.pop(lecture_id, None)
+    # The archive, publisher and recognizer share a key before any side effects.
+    # Reattachment is read-only and can never compensate an existing run.
+    run_id = str(uuid.uuid4()) if starting_new_run else current.run_id
     try:
-        archive = await control_lecture_archive(settings.lecture_logging_socket, "start", lecture_id)
+        archive = await control_lecture_archive(
+            settings.lecture_logging_socket, "start" if starting_new_run else "resume", lecture_id, run_id=run_id,
+        )
     except Exception as e:
         if str(e) == "deployment_in_progress":
             raise HTTPException(status_code=503, detail="Сервисы обновляются. Повторите запуск позже.") from e
@@ -579,18 +645,27 @@ async def _start_lecture(lecture_id: str, numeric_id: int, req: LectureStartRequ
     try:
         binding = await publisher.start_lecture(
             lecture_id,
+            run_id=run_id,
             durable=req.durable,
             auto_delete=req.auto_delete,
             expires_ms=req.expires_ms,
             message_ttl_ms=req.message_ttl_ms,
             admitted=False,
         )
-    except Exception:
-        await _stop_archive_after_failed_start(lecture_id)
+    except (Exception, asyncio.CancelledError):
+        if starting_new_run:
+            await _stop_archive_after_failed_start(lecture_id, run_id)
         raise
 
     try:
         await _start_recognizer(binding)
+        if starting_new_run and archive and archive.get("state") == "reserved":
+            try:
+                await control_lecture_archive(settings.lecture_logging_socket, "activate", lecture_id,
+                                              run_id=run_id, session_id=archive["session_id"])
+            except Exception as error:
+                event("lecture_archive_activation_failed", lecture_id, run_id=run_id, error_type=type(error).__name__)
+                raise HTTPException(status_code=503, detail="lecture_archive_start_failed") from error
     except (Exception, asyncio.CancelledError) as e:
         if starting_new_run:
             _failed_start_rollbacks[lecture_id] = binding.run_id
@@ -777,7 +852,7 @@ async def _finish_drained_archive(lecture_id: str, pending: _ArchiveStop) -> dic
     run_id = pending.run_id
     if not pending.closed:
         try:
-            archive = await control_lecture_archive(settings.lecture_logging_socket, "stop", lecture_id)
+            archive = await control_lecture_archive(settings.lecture_logging_socket, "stop", lecture_id, run_id=run_id)
         except Exception as error:
             event("lecture_archive_stop_failed", lecture_id, run_id=run_id, error_type=type(error).__name__)
             raise HTTPException(status_code=503, detail="Распознавание завершено. Повторите остановку для закрытия архива.") from error
@@ -825,7 +900,8 @@ async def _end_legacy_lecture(lecture_id: str, req: LectureEndRequest) -> dict:
     event("lecture_stopped", lecture_id, deleted=deleted)
     archive_error = None
     try:
-        archive = await control_lecture_archive(settings.lecture_logging_socket, "stop", lecture_id)
+        archive = await control_lecture_archive(settings.lecture_logging_socket, "stop", lecture_id,
+                                                run_id=binding.run_id if binding else req.run_id)
     except Exception as e:
         event("lecture_archive_stop_failed", lecture_id, error_type=type(e).__name__)
         archive = None
@@ -1429,24 +1505,8 @@ async def ws_stream(ws: WebSocket) -> None:
 
                 if isinstance(payload, dict) and payload.get("type") == "camera_sender_stats":
                     # Client telemetry stays nested; socket binding owns all identity fields.
-                    def numeric_fields(value):
-                        if not isinstance(value, dict):
-                            return {}
-                        return {key: number for key, number in list(value.items())[:48]
-                                if isinstance(key, str) and len(key) <= 64
-                                and (number is None or isinstance(number, bool)
-                                     or (type(number) in (int, float) and 0 <= number <= 1e16 and math.isfinite(number)))}
-                    browser = numeric_fields({key: payload.get(key) for key in
-                                              ("schema_version", "report_seq", "uptime_ms", "selected_fps")})
-                    browser["scheduler"] = numeric_fields(payload.get("scheduler"))
-                    browser["capture"] = numeric_fields(payload.get("capture"))
-                    latency = payload.get("latency", {})
-                    if isinstance(latency, dict):
-                        browser["latency"] = numeric_fields(latency)
-                        for key in ("result", "overlay"):
-                            browser["latency"][key] = numeric_fields(latency.get(key))
                     event("camera_sender_stats", lecture_id, run_id=binding.run_id, stream_id=stream_id,
-                          browser=browser,
+                          browser=sender_stats(payload),
                           server={"uptime_seconds": round(asyncio.get_running_loop().time() - stream_started, 3),
                                   **totals, "crop_queue": crop_queue.telemetry() if crop_queue else None})
                     continue

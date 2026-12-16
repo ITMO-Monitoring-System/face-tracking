@@ -946,6 +946,40 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reports[0].kwargs["server"]["frames_decoded"], 1)
         self.assertEqual(reports[1].kwargs["server"]["binary_messages_received"], 0)
 
+    async def test_sender_windows_and_final_are_bounded_and_do_not_advance_input(self):
+        async with self.connect() as socket:
+            for version in (2, 3):
+                await socket.frame()
+                await self.receive(socket, "faces")
+                await socket.deliver({"type": "websocket.receive", "text": json.dumps({
+                    "type": "camera_sender_stats", "schema_version": version, "final_window": version == 3,
+                    "lecture_id": 100, "run_id": 200, "stream_id": 300,
+                    "capture": {"frames_sent": version - 1, "video_last_frame_age_ms": None},
+                    "latency": {"result": {"samples": 1, "p95_ms": 120, "unexpected": 3},
+                                "overlay": {"p50_ms": None}, "transport": {"p99_ms": 60},
+                                "late_responses": 0, "fresh_renders": 0},
+                    "source": {**{str(i): i for i in range(60)}, "worker": True, "received": 300,
+                               "media_ms": float("inf"), "early": -1, "busy": {}, "lecture_id": 5},
+                    "window": {"duration_ms": 10000, "sent": 1, "late": 0, "screens": ["private"]},
+                    "stages": {"jpeg_ms": 12.5, "slot_ms": float("nan")},
+                    "lifecycle": {"focused": False, "hidden_ms": 750, "name": "private"},
+                })})
+        reports = [call.kwargs for call in self.log.call_args_list if call.args[0] == "camera_sender_stats"]
+        self.assertEqual([r["server"]["binary_messages_received"] for r in reports], [1, 2])
+        self.assertEqual([r["browser"]["final_window"] for r in reports], [False, True])
+        for r in reports:
+            self.assertEqual(r["run_id"], "test-run")
+            browser = r["browser"]
+            self.assertNotIn("lecture_id", browser)
+            self.assertEqual(browser["source"], {"received": 300, "worker": True})
+            self.assertEqual(browser["window"], {"duration_ms": 10000, "sent": 1, "late": 0})
+            self.assertEqual(browser["stages"], {"jpeg_ms": 12.5})
+            self.assertEqual(browser["lifecycle"], {"focused": False, "hidden_ms": 750})
+            self.assertEqual(browser["latency"]["result"], {"samples": 1, "p95_ms": 120})
+            self.assertEqual(browser["latency"]["overlay"], {"p50_ms": None})
+            self.assertEqual(browser["latency"]["transport"], {"p99_ms": 60})
+            json.dumps(browser, allow_nan=False)
+
     async def test_broken_and_empty_jpeg_are_counted_before_decode_and_do_not_close_socket(self):
         async with self.connect() as socket:
             for raw in (b"not-a-jpeg", b""):
