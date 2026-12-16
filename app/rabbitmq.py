@@ -6,11 +6,12 @@ import json
 import os
 import uuid
 from .logging_utils import event
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import Any
 
 import aio_pika
-from aiormq.exceptions import ChannelInvalidStateError, DeliveryError, PublishError
+from aiormq.exceptions import AMQPConnectionError, ChannelInvalidStateError, DeliveryError, PublishError
 from pamqp.commands import Basic
 
 # По умолчанию используем бинарный формат (raw JPEG в body, метаданные в headers).
@@ -18,13 +19,23 @@ from pamqp.commands import Basic
 _BINARY_AMQP = os.getenv("BINARY_AMQP", "1") == "1"
 
 
-@dataclass(frozen=True)
+@dataclass
 class LectureBinding:
     lecture_id: str
     run_id: str
     queue_name: str
     routing_key: str
     queue: aio_pika.Queue
+    drain_version: int = 0
+    admitted: bool = True
+    sealed: bool = False
+    processing_completed: bool = False
+    drain_progress: dict = field(default_factory=dict)
+    inflight: set[asyncio.Task] = field(default_factory=set)
+    publishing_bytes: int = 0
+    publish_counts: Counter = field(default_factory=Counter)
+    stream_closures: set[asyncio.Event] = field(default_factory=set)
+    admission_closed: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class CropPublishError(RuntimeError):
@@ -94,6 +105,7 @@ class FacePublisher:
             if run_id is not None and binding.run_id != run_id:
                 raise ValueError("lecture_run_changed")
             self._ending.add(lecture_id)
+            binding.admission_closed.set()
         return binding
 
     def _queue_name(self, lecture_id: str) -> str:
@@ -110,6 +122,7 @@ class FacePublisher:
         auto_delete: bool = False,
         expires_ms: int | None = None,
         message_ttl_ms: int | None = None,
+        admitted: bool = True,
     ) -> LectureBinding:
         if not self._exchange or not self._channel:
             raise RuntimeError("publisher not connected")
@@ -125,8 +138,7 @@ class FacePublisher:
             queue_name = f"{self._queue_name(lecture_id)}.{run_id}"
             routing_key = f"{self._routing_key(lecture_id)}.{run_id}"
 
-            # Retire orphaned queues after a process restart. Active consumers prevent expiration.
-            arguments: dict[str, Any] = {"x-expires": 24 * 60 * 60 * 1000}
+            arguments: dict[str, Any] = {}
             if expires_ms is not None:
                 arguments["x-expires"] = int(expires_ms)
             if message_ttl_ms is not None:
@@ -137,8 +149,10 @@ class FacePublisher:
                 durable=durable,
                 auto_delete=auto_delete,
                 arguments=arguments or None,
+                # Restoring a deleted queue would disguise loss of confirmed crops.
+                robust=False,
             )
-            await queue.bind(self._exchange, routing_key=routing_key)
+            await queue.bind(self._exchange, routing_key=routing_key, robust=False)
 
             binding = LectureBinding(
                 lecture_id=lecture_id,
@@ -146,10 +160,39 @@ class FacePublisher:
                 queue_name=queue_name,
                 routing_key=routing_key,
                 queue=queue,
+                admitted=admitted,
             )
             self._bindings[lecture_id] = binding
             event("tracking_queue_started", lecture_id)
             return binding
+
+    async def recover_ending(self, lecture_id: str, run_id: str) -> LectureBinding:
+        queue_name = f"{self._queue_name(lecture_id)}.{run_id}"
+        # Never declare or restore the queue during recovery. Missing queues must
+        # stay distinguishable from empty queues.
+        queue = await self._channel.get_queue(queue_name, ensure=False)
+        binding = LectureBinding(
+            lecture_id, run_id, queue_name, f"{self._routing_key(lecture_id)}.{run_id}", queue, drain_version=1,
+        )
+        self._bindings[lecture_id] = binding
+        self.begin_end_lecture(lecture_id, run_id)
+        return binding
+
+    async def seal_run(self, binding: LectureBinding) -> None:
+        if binding.sealed:
+            return
+
+        # No await separates the admission check and registration in publish_face_jpeg.
+        # Socket cancellation cannot cancel the registered publisher confirms.
+        if binding.inflight:
+            await asyncio.wait(binding.inflight)
+        if binding.stream_closures:
+            await asyncio.gather(*(closed.wait() for closed in binding.stream_closures))
+
+        await binding.queue.unbind(self._exchange, routing_key=binding.routing_key)
+        binding.sealed = True
+        event("tracking_input_sealed", binding.lecture_id, run_id=binding.run_id,
+              publications=dict(binding.publish_counts))
 
     async def end_lecture(self, lecture_id: str, *, if_unused: bool = False, if_empty: bool = False, run_id: str | None = None) -> bool:
         async with self._lock:
@@ -173,23 +216,52 @@ class FacePublisher:
         return True
 
     async def publish_face_jpeg(self, lecture_id: str, jpeg_bytes: bytes, metadata: dict | None, *, run_id: str | None = None) -> None:
-        if not self._exchange:
-            raise RuntimeError("publisher not connected")
-
         binding = self._bindings.get(lecture_id)
+
+        def discarded(outcome: str) -> None:
+            # Whitelist identifiers. In particular do not log the supplied headers or the crop.
+            fields = {k: metadata[k] for k in ("request_id", "stream_id", "frame_sequence", "track_id")
+                      if metadata and k in metadata}
+            event("crop_discarded", lecture_id, outcome=outcome,
+                  run_id=run_id if run_id is not None else (binding.run_id if binding else None), **fields)
+
+        if not self._exchange:
+            discarded("publisher_not_connected")
+            raise RuntimeError("publisher not connected")
         if not binding:
+            discarded("lecture_not_started")
             raise RuntimeError(f"lecture not started: {lecture_id}")
         if run_id is not None and binding.run_id != run_id:
+            discarded("lecture_run_changed")
             raise RuntimeError("lecture_run_changed")
         if self.is_lecture_ending(lecture_id):
+            discarded("lecture_ending")
             raise RuntimeError("lecture_ending")
+        if not binding.admitted:
+            discarded("lecture_starting")
+            raise RuntimeError("lecture_starting")
 
-        request_id = (metadata or {}).get("request_id") or str(uuid.uuid4())
-        log_fields = {key: metadata[key] for key in
-                      ("type", "camera_source", "frame_wh", "crop_wh", "idx", "track_id",
-                       "stream_id", "frame_sequence")
-                      if metadata and key in metadata}
+        # The task stays owned by the run when an HTTP/WS caller goes away.
+        size = len(jpeg_bytes)
+        if len(binding.inflight) >= 64 or binding.publishing_bytes + size > 16 * 1024 * 1024:
+            binding.publish_counts["limit_before_send"] += 1
+            discarded("limit_before_send")
+            raise CropPublishError("limit_before_send")
+        task = asyncio.create_task(self._publish(binding, jpeg_bytes, metadata))
+        binding.inflight.add(task)
+        binding.publishing_bytes += size
 
+        def finished(publication: asyncio.Task) -> None:
+            binding.inflight.discard(publication)
+            binding.publishing_bytes -= size
+            if not publication.cancelled():
+                publication.exception()
+
+        task.add_done_callback(finished)
+        await asyncio.shield(task)
+
+    @staticmethod
+    def _message(lecture_id: str, request_id: str, jpeg_bytes: bytes, metadata: dict | None) -> aio_pika.Message:
         if _BINARY_AMQP:
             # Бинарный формат: raw JPEG в body, метаданные в headers.
             # Списки и dict-ы сериализуем в JSON-строки, чтобы влезли в AMQP headers.
@@ -228,10 +300,32 @@ class FacePublisher:
                 headers={"lecture_id": lecture_id},
                 delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
             )
-        log_fields.update(request_id=request_id, run_id=binding.run_id)
+        return msg
+
+    async def _publish(self, binding: LectureBinding, jpeg_bytes: bytes, metadata: dict | None) -> None:
+        lecture_id = binding.lecture_id
+        request_id = (metadata or {}).get("request_id") or str(uuid.uuid4())
+        log_fields = {key: metadata[key] for key in
+                      ("type", "camera_source", "frame_wh", "crop_wh", "idx", "track_id",
+                       "stream_id", "frame_sequence")
+                      if metadata and key in metadata}
+
         try:
-            confirmation = await self._exchange.publish(msg, routing_key=binding.routing_key, mandatory=True)
+            msg = self._message(lecture_id, request_id, jpeg_bytes, metadata)
+        except Exception:
+            binding.publish_counts["serialization_failed"] += 1
+            event("crop_discarded", lecture_id, run_id=binding.run_id, request_id=request_id,
+                  outcome="serialization_failed", **{k: log_fields[k] for k in
+                  ("stream_id", "track_id", "frame_sequence") if k in log_fields})
+            raise CropPublishError("serialization_failed") from None
+        log_fields.update(request_id=request_id, run_id=binding.run_id)
+        binding.publish_counts["started"] += 1
+        try:
+            confirmation = await self._exchange.publish(
+                msg, routing_key=binding.routing_key, mandatory=True, timeout=5,
+            )
             if isinstance(confirmation, Basic.Ack):
+                binding.publish_counts["confirmed"] += 1
                 event("crop_published", lecture_id, bytes=len(jpeg_bytes), outcome="queued", **log_fields)
                 return
             outcome = "nack" if isinstance(confirmation, (Basic.Nack, Basic.Reject)) else "unconfirmed"
@@ -243,12 +337,13 @@ class FacePublisher:
                 outcome = "nack"
             elif isinstance(exc, TimeoutError):
                 outcome = "confirm_timeout_unknown"
-            elif isinstance(exc, (ConnectionError, OSError, ChannelInvalidStateError)):
+            elif isinstance(exc, (AMQPConnectionError, ConnectionError, OSError, ChannelInvalidStateError)):
                 outcome = "connection_lost"
             elif isinstance(exc, CropPublishError):
                 outcome = exc.outcome
             else:
                 outcome = "publish_failed"
+            binding.publish_counts[outcome] += 1
             event("crop_publish_failed", lecture_id, error_type=type(exc).__name__, outcome=outcome, **log_fields)
             if isinstance(exc, TimeoutError):
                 raise

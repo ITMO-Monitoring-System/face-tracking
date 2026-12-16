@@ -79,3 +79,26 @@ class LectureAccessTest(unittest.TestCase):
             self.assertEqual(self.control(action, token="owner").status_code, 503)
         self.start.assert_not_awaited()
         self.stop.assert_not_awaited()
+
+    def test_run_state_checks_owner_requires_consistent_snapshot_and_never_acts(self):
+        path = "/api/lectures/9/run-state"
+        def read(token="owner"):
+            return self.client.get(path, headers={"Authorization": f"Bearer {token}"})
+
+        self.assertEqual(self.client.get(path).status_code, 401)
+        for token in ("other", "student", "admin"):
+            self.assertEqual(read(token).status_code, 403)
+        self.assertEqual(read().status_code, 503)
+        rid = "d1f6c95d-cd94-45ec-a363-8e71e5942887"
+        with patch("app.main._backend_drain_state", new_callable=AsyncMock) as snapshot:
+            for state in ("none", "running", "stopping", "cleanup_pending", "completed"):
+                data = {"lecture_id": 9, "run_id": None if state == "none" else rid, "state": state,
+                        "cleanup_pending": state == "cleanup_pending"}
+                snapshot.return_value = data
+                self.assertEqual(read().json(), {**data, "can_resume": False})
+            for bad in ({"lecture_id": 8}, {"run_id": None}, {"run_id": "wrong"}, {"state": "unknown"},
+                        {"cleanup_pending": True}):
+                snapshot.return_value = {**data, **bad}
+                self.assertEqual(read().status_code, 503)
+        self.start.assert_not_awaited()
+        self.stop.assert_not_awaited()

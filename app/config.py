@@ -94,13 +94,17 @@ class Settings:
     tile_detect_enabled: bool = os.getenv("TILE_DETECT_ENABLED", "true").strip().lower() in {
         "1", "true", "yes", "y", "on",
     }
-    tile_detect_cols: int = int(os.getenv("TILE_DETECT_COLS", "3"))
+    tile_detect_cols: int = int(os.getenv("TILE_DETECT_COLS", "4"))
     tile_detect_rows: int = int(os.getenv("TILE_DETECT_ROWS", "2"))
     tile_detect_overlap: float = float(os.getenv("TILE_DETECT_OVERLAP", "0.3"))
     tile_detect_nms_iou: float = float(os.getenv("TILE_DETECT_NMS_IOU", "0.4"))
     tile_detect_min_face_px: int = int(os.getenv("TILE_DETECT_MIN_FACE_PX", "20"))
-    # Тайлинг запускается только раз в N кадров (1 = каждый кадр, 3 = каждый 3-й)
-    tile_detect_every_n_frames: int = int(os.getenv("TILE_DETECT_EVERY_N_FRAMES", "3"))
+    # Профиль C использует плитки на каждом обработанном кадре.
+    tile_detect_every_n_frames: int = int(os.getenv("TILE_DETECT_EVERY_N_FRAMES", "1"))
+    # Detailed frame-level publication decisions are for an isolated diagnostic run only.
+    browser_crop_diagnostics: bool = os.getenv("BROWSER_CROP_DIAGNOSTICS", "false").strip().lower() in {
+        "1", "true", "yes", "y", "on",
+    }
     # Experimental; keep disabled until a labelled classroom clip validates it.
     far_detect_regions = parse_far_detect_regions(os.getenv("FAR_DETECT_REGIONS", "[]"))
     # Optional normalized browser-only crop for a single short-range pass.
@@ -161,6 +165,7 @@ class Settings:
     connect_service_out_amqp_url: str | None = os.getenv("CONNECT_SERVICE_OUT_AMQP_URL")
     connect_service_out_queue: str | None = os.getenv("CONNECT_SERVICE_OUT_QUEUE")
 
+    lecture_drain_timeout_seconds: float = float(os.getenv("LECTURE_DRAIN_TIMEOUT_SECONDS", "15"))
     lecture_start_ready_timeout_seconds: float = float(os.getenv("LECTURE_START_READY_TIMEOUT_SECONDS", "15.0"))
     lecture_logging_socket: str | None = os.getenv("LECTURE_LOGGING_SOCKET")
     lecture_backend_url: str = os.getenv("LECTURE_BACKEND_URL", "http://127.0.0.1:8080")

@@ -55,6 +55,7 @@ class CropWork:
     manual: bool
     done: asyncio.Future
     attempt_started: bool = False
+    resolved: bool = False
 
 
 class CropQueue:
@@ -75,7 +76,8 @@ class CropQueue:
         self.bytes_pending = 0
         self.closed = False
         self.ready = asyncio.Event()
-        self.stats = dict(replaced=0, expired=0, rejected_limit=0, confirmed=0, failed=0, publish_timeouts=0)
+        self.stats = dict(replaced=0, expired=0, rejected_limit=0, confirmed=0, failed=0,
+                          publish_timeouts=0, publish_unknown=0, cancelled_before_send=0)
         self.budget.queues.add(self)
         self.worker = asyncio.create_task(self._run())
 
@@ -138,13 +140,23 @@ class CropQueue:
             if work.done.done():
                 del self.history[key]
 
-    def _resolve(self, work, status):
+    def _resolve(self, work, status, *, discard_reason=None):
+        if work.resolved:
+            return
+        work.resolved = True
         if not work.done.done():
             work.done.set_result(status)
         work.pixels = np.empty((0,), dtype=np.uint8)
         # A missing confirm does not tell us whether RabbitMQ queued the crop.
         # Keep the timed-out result so a manual request cannot resend that frame under a new ID.
-        if status not in {"confirmed", "publish_timeout"}:
+        # After hand-off only the publisher can say whether the message was sent.
+        # A local timeout/cancellation can still be followed by a broker ACK.
+        if not work.attempt_started:
+            reason = "cancelled_before_send" if status == "closed" else status
+            event("crop_discarded", self.lecture_id, run_id=self.run_id,
+                  stream_id=work.metadata.get("stream_id"), request_id=work.metadata["request_id"],
+                  frame_sequence=work.sequence, track_id=work.track_id, outcome=discard_reason or reason)
+        if status not in {"confirmed", "publish_timeout", "publish_unknown"}:
             self.history.pop((work.track_id, work.sequence), None)
 
     def feedback_request_ids(self) -> list[str]:
@@ -203,16 +215,22 @@ class CropQueue:
                         self._resolve(work, "run_changed")
                         continue
                     encoding_started = time.monotonic()
-                    jpeg = await asyncio.to_thread(self.encode, work.pixels)
+                    try:
+                        jpeg = await asyncio.to_thread(self.encode, work.pixels)
+                    except Exception:
+                        self.stats["failed"] += 1
+                        self._resolve(work, "publish_failed", discard_reason="encode_failed")
+                        continue
                     encoding_ms = (time.monotonic() - encoding_started) * 1000
                     work.pixels = np.empty((0,), dtype=np.uint8)
                     self.active_bytes = len(jpeg)
                     if self.closed:
+                        self.stats["cancelled_before_send"] += 1
                         self._resolve(work, "closed")
                         continue
                     if self.bytes_pending + self.active_bytes > self.max_bytes:
                         self.stats["rejected_limit"] += 1
-                        self._resolve(work, "limit")
+                        self._resolve(work, "limit", discard_reason="encoded_bytes_limit")
                         continue
                     if not self.current():
                         self._resolve(work, "run_changed")
@@ -245,7 +263,6 @@ class CropQueue:
                             )
                     except TimeoutError:
                         outcome = "confirm_timeout_unknown"
-                        self.stats["failed"] += 1
                         self.stats["publish_timeouts"] += 1
                         self._resolve(work, "publish_timeout")
                         continue
@@ -254,6 +271,11 @@ class CropQueue:
                         raise
                     except Exception as exc:
                         outcome = exc.outcome if isinstance(exc, CropPublishError) else "publish_failed"
+                        if isinstance(exc, CropPublishError) and outcome not in {
+                                "nack", "unroutable", "limit_before_send", "serialization_failed"}:
+                            self.stats["publish_unknown"] += 1
+                            self._resolve(work, "publish_unknown")
+                            continue
                         raise
                     finally:
                         event("crop_publish_finished", self.lecture_id, outcome=outcome,
@@ -269,20 +291,19 @@ class CropQueue:
                     self.stats["confirmed"] += 1
                     self._resolve(work, "confirmed")
                 except asyncio.CancelledError:
-                    self._resolve(work, "cancelled")
+                    if not work.attempt_started:
+                        self.stats["cancelled_before_send"] += 1
+                    self._resolve(work, "cancelled" if work.attempt_started else "closed")
                     raise
                 except Exception:
                     self.stats["failed"] += 1
-                    self._resolve(work, "publish_failed")
+                    self._resolve(work, "publish_failed", discard_reason="preparation_failed")
                 finally:
                     self.tracker.release_attempt(work.track_id)
                     self.active = None
                     self.active_bytes = 0
         finally:
-            for work in self.pending.values():
-                self._resolve(work, "closed")
-            self.pending.clear()
-            self.bytes_pending = 0
+            self.stop_accepting()
 
     def telemetry(self):
         self._expire_pending()
@@ -292,16 +313,21 @@ class CropQueue:
                 "oldest_age_ms": max((time.monotonic() - work.created for work in self.pending.values()),
                                      default=0) * 1000}
 
-    async def close(self, grace=0.5):
-        if self.worker.done():
-            await asyncio.gather(self.worker, return_exceptions=True)
-            return
+    def stop_accepting(self):
         self.closed = True
+        self._expire_pending()
         for work in self.pending.values():
+            self.stats["cancelled_before_send"] += 1
             self._resolve(work, "closed")
         self.pending.clear()
         self.bytes_pending = 0
         self.ready.set()
+
+    async def close(self, grace=0.5):
+        self.stop_accepting()
+        if self.worker.done():
+            await asyncio.gather(self.worker, return_exceptions=True)
+            return
         try:
             await asyncio.wait_for(asyncio.shield(self.worker), timeout=grace)
         except TimeoutError:

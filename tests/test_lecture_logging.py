@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime, timezone
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,8 +32,10 @@ class LectureLoggingTest(unittest.IsolatedAsyncioTestCase):
                 await server.wait_closed()
             self.assertEqual(started["session_id"], stopped["session_id"])
             self.assertEqual(stopped["state"], "finalizing")
-            self.assertEqual(requests, [{"action": "start", "lecture_id": "12"},
-                                        {"action": "stop", "lecture_id": "12"}])
+            stop_requested_at = datetime.fromisoformat(requests[1].pop("requested_at"))
+        self.assertEqual(stop_requested_at.tzinfo, timezone.utc)
+        self.assertEqual(requests, [{"action": "start", "lecture_id": "12"},
+                                    {"action": "stop", "lecture_id": "12"}])
 
     async def test_unavailable_collector_fails_start(self):
         with tempfile.TemporaryDirectory() as directory:
