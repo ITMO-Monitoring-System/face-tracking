@@ -21,6 +21,9 @@ from scipy.optimize import linear_sum_assignment
 from .detector import FaceBox
 
 
+EARLY_ATTEMPTS_PER_SECOND = 15
+
+
 def _iou(a: FaceBox, b: FaceBox) -> float:
     ax1, ay1, ax2, ay2 = a.x, a.y, a.x + a.w, a.y + a.h
     bx1, by1, bx2, by2 = b.x, b.y, b.x + b.w, b.y + b.h
@@ -64,6 +67,7 @@ class Track:
     publishing: bool = False
     early_outcomes: dict[int, str] = field(default_factory=dict)
     feedback_retry_used: bool = False
+    early_window: float = 2.0
 
 
 @dataclass
@@ -90,16 +94,20 @@ class IoUTracker:
         republish_interval: float = 30.0,
         max_age: float = 5.0,
         fallback_max_age: float | None = None,
+        profile_d: bool = False,
     ) -> None:
         self._iou = float(iou_threshold)
         self._republish = float(republish_interval)
         self._max_age = float(max_age)
         self._fallback_max_age = fallback_max_age
+        self._profile_d = profile_d
+        self._previous_frame_ts: float | None = None
         self._tracks: dict[int, Track] = {}
         self._next_id: int = 1
         self._lock = Lock()
 
-    def update(self, faces: List[FaceBox], ts: float | None = None) -> List[TrackedFace]:
+    def update(self, faces: List[FaceBox], ts: float | None = None,
+               shift_px: tuple[float, float] | None = None) -> List[TrackedFace]:
         """Сопоставить текущие faces с треками. Вернуть TrackedFace со флагом публикации."""
         now = float(ts) if ts is not None else time.time()
         results: List[TrackedFace] = []
@@ -109,7 +117,8 @@ class IoUTracker:
             for tid in expired:
                 del self._tracks[tid]
 
-            assigned = self._assign(faces, now)
+            assigned = self._assign(faces, now, shift_px)
+            self._previous_frame_ts = now
             for index, face in enumerate(faces):
                 tid = assigned.get(index)
                 if tid is None:
@@ -133,15 +142,45 @@ class IoUTracker:
 
         return results
 
-    def _assign(self, faces: List[FaceBox], now: float) -> dict[int, int]:
+    def _matching_boxes(self, tracks, faces, now, shift_px) -> list[FaceBox]:
+        boxes = [track.bbox for track in tracks]
+        if (not self._profile_d or shift_px is None or self._previous_frame_ts is None
+                or not 0 <= now - self._previous_frame_ts <= 0.6
+                or not all(math.isfinite(value) for value in shift_px)):
+            return boxes
+
+        # The camera estimate spans exactly two frames. Never extrapolate missed
+        # tracks, move stored observations or apply an ambiguous projected match.
+        dx, dy = shift_px
+        projected = {}
+        candidates = {}
+        owners = Counter()
+        for col, track in enumerate(tracks):
+            if (track.last_seen_ts != self._previous_frame_ts or
+                    math.hypot(dx, dy) > 4 * max(track.bbox.w, track.bbox.h)):
+                continue
+            predicted = track.bbox.translated(round(dx), round(dy))
+            projected[col] = predicted
+            hits = [i for i, face in enumerate(faces) if _iou(face, predicted) >= self._iou]
+            candidates[col] = hits
+            owners.update(hits)
+        for col, hits in candidates.items():
+            if len(hits) == 1 and owners[hits[0]] == 1:
+                face = faces[hits[0]]
+                if _nearby_at_similar_scale(face, projected[col]):
+                    boxes[col] = projected[col]
+        return boxes
+
+    def _assign(self, faces: List[FaceBox], now: float, shift_px=None) -> dict[int, int]:
         if not faces or not self._tracks:
             return {}
         tracks = list(self._tracks.values())
+        boxes = self._matching_boxes(tracks, faces, now, shift_px)
         # A stable row order makes equal-cost assignments independent of detection order.
         ordered = sorted(enumerate(faces), key=lambda item: (
             item[1].x, item[1].y, item[1].w, item[1].h, item[1].landmarks,
         ))
-        overlaps = np.array([[_iou(face, track.bbox) for track in tracks] for _, face in ordered])
+        overlaps = np.array([[_iou(face, box) for box in boxes] for _, face in ordered])
         eligible = overlaps >= self._iou
         # One more eligible pair outweighs any possible change in the sum of IoUs.
         pair_weight = min(len(faces), len(tracks)) + 1
@@ -157,7 +196,7 @@ class IoUTracker:
             fallback_pairs = []
             for row, (index, face) in enumerate(ordered):
                 for col, track in recent:
-                    fallback_eligible = overlaps[row, col] >= 0.10 and _nearby_at_similar_scale(face, track.bbox)
+                    fallback_eligible = overlaps[row, col] >= 0.10 and _nearby_at_similar_scale(face, boxes[col])
                     if eligible[row, col] or fallback_eligible:
                         by_detection[index] += 1
                         by_track[track.id] += 1
@@ -167,13 +206,20 @@ class IoUTracker:
                             if by_detection[index] == 1 and by_track[track_id] == 1)
         return assigned
 
+    def _early_retry(self, track: Track, now: float) -> bool:
+        return (track.first_published_ts is not None and track.successful_publications < 3
+                and now - track.first_published_ts < track.early_window
+                and (not self._profile_d or "match" not in track.early_outcomes.values()))
+
     def _can_publish(self, track: Track, now: float, frame_sequence: int | None = None) -> bool:
         if track.publishing or (frame_sequence is not None and frame_sequence == track.last_published_sequence):
             return False
+        if (self._profile_d and frame_sequence is not None and track.last_published_sequence is not None
+                and frame_sequence < track.last_published_sequence):
+            return False
         if track.first_published_ts is None:
             return True
-        if (track.last_published_sequence is not None and
-                track.successful_publications < 3 and now - track.first_published_ts < 2.0):
+        if track.last_published_sequence is not None and self._early_retry(track, now):
             return now - track.last_published_ts >= 0.5
         if (self._feedback_retry_due(track, now) and frame_sequence is not None
                 and frame_sequence > track.last_published_sequence):
@@ -204,11 +250,21 @@ class IoUTracker:
             track = self._tracks.get(track_id)
             return track is not None and track.first_published_ts is None
 
+    def publication_priority(self, track_id: int) -> tuple[int, float]:
+        """First sightings, then second/third waves, oldest publication first."""
+        with self._lock:
+            track = self._tracks.get(track_id)
+            if track is None:
+                return 4, math.inf
+            if track.first_published_ts is None:
+                return 0, track.first_seen_ts
+            return min(track.successful_publications, 3), track.last_published_ts
+
     def is_early(self, track_id: int, ts: float) -> bool:
         with self._lock:
             track = self._tracks.get(track_id)
             return track is not None and (track.first_published_ts is None or
-                (track.successful_publications < 3 and ts - track.first_published_ts < 2.0)
+                self._early_retry(track, ts)
                 or self._feedback_retry_due(track, ts))
 
     def begin_attempt(self, track_id: int, frame_sequence: int, ts: float) -> bool:
@@ -255,8 +311,11 @@ class IoUTracker:
                         continue
                     if tr.first_published_ts is None:
                         tr.first_published_ts = now
-                    if (frame_sequence is not None and tr.successful_publications < 3
-                            and attempt_ts - tr.first_published_ts < 2.0):
+                        if self._profile_d:
+                            # Two more waves, with margin for frame cadence and broker ACKs.
+                            wave_seconds = math.ceil(len(self._tracks) / EARLY_ATTEMPTS_PER_SECOND)
+                            tr.early_window = min(18.0, max(12.0, 2 * wave_seconds + 2.0))
+                    if frame_sequence is not None and self._early_retry(tr, attempt_ts):
                         tr.early_outcomes[frame_sequence] = "pending"
                         awaiting_feedback = True
                     tr.last_published_ts = now
@@ -268,6 +327,7 @@ class IoUTracker:
     def reset(self) -> None:
         with self._lock:
             self._tracks.clear()
+            self._previous_frame_ts = None
             self._next_id = 1
 
     def active_tracks(self) -> int:

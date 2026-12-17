@@ -114,6 +114,77 @@ class BrowserStreamTest(unittest.IsolatedAsyncioTestCase):
     def published_metadata(self):
         return [call.kwargs["metadata"] for call in self.publish.await_args_list]
 
+    async def test_profile_d_uses_shift_for_ids_without_enabling_browser_hints(self):
+        self.enterContext(patch.multiple(main.settings, profile_d=True, auto_publish_interval=10,
+                                         browser_camera_shift_enabled=False, browser_fresh_projection_enabled=False))
+        self.detect.side_effect = [[self.face], [self.face.translated(30, 0)]]
+        score = self.enterContext(patch.object(main, "face_quality", wraps=main.face_quality))
+        motion = self.enterContext(patch.object(main, "BrowserCameraShift")).return_value
+        motion.hint = None
+        async with self.connect() as socket:
+            await socket.frame(size=300)
+            first = await self.receive(socket, "faces")
+            self.assertEqual((await self.receive(socket, "auto_publish"))["data"]["published"], 1)
+            self.assertEqual(score.call_args.args[1], self.face)
+            self.frame_ts += 0.2
+            motion.hint = {"from_input_sequence": 1, "dx": .10, "dy": 0.}
+            await socket.frame(size=300)
+            second = await self.receive(socket, "faces")
+            self.assertEqual(second["tracks"][0]["id"], first["tracks"][0]["id"])
+            self.assertNotIn("camera_shift", second)
+            self.assertEqual(second["tracks"][0]["bbox"][0], .12)
+        self.publish.assert_awaited_once()
+
+    async def test_profile_d_health_follows_socket_and_rejects_stale_manual_requests(self):
+        self.enterContext(patch.multiple(main.settings, tracking_profile="D", profile_d=True))
+        clock = self.enterContext(patch.object(main, "monotonic", return_value=100.))
+        async with self.connect() as socket:
+            await socket.frame()
+            await self.receive(socket, "faces")
+            clock.return_value += 3.5
+            await socket.recognize()
+            self.assertEqual((await self.receive(socket, "error"))["error"], "stale_frame")
+            report = await main.lecture_stream_health(9)
+            self.assertEqual(report["profile"], "D")
+            stream, = report["streams"]
+            self.assertTrue(stream["stalled"])
+            self.assertEqual(stream["last_frame_age_ms"], 3500)
+            self.assertEqual(stream["stale_frames"], 1)
+            self.assertEqual(stream["crop_queue"]["pending"], 0)
+            self.assertEqual((await main.lecture_stream_health(8))["streams"], [])
+            await socket.frame()
+            await self.receive(socket, "faces")
+            self.assertFalse((await main.lecture_stream_health(9))["streams"][0]["stalled"])
+        self.assertEqual((await main.lecture_stream_health(9))["streams"], [])
+        self.publish.assert_not_awaited()
+        summary = next(c.kwargs for c in self.log.call_args_list if c.args[0] == "camera_frame_counts")
+        self.assertEqual(summary["stale_frames"], 1)
+        self.assertGreaterEqual(summary["detector_wait_ms_p95"], 0)
+        self.assertIsNotNone(summary["receive_to_result_ms_p95"])
+
+    async def test_profile_d_drops_result_that_aged_out_during_detection(self):
+        self.enterContext(patch.multiple(main.settings, profile_d=True, auto_publish_interval=10))
+        clock = self.enterContext(patch.object(main, "monotonic", return_value=100.))
+
+        def slow_detection(*args, **kwargs):
+            clock.return_value += 1.1
+            return [self.face]
+
+        self.detect.side_effect = slow_detection
+        async with self.connect() as socket:
+            await socket.frame()
+            await socket.recognize()
+            self.assertEqual((await self.receive(socket, "error"))["error"], "stale_frame")
+            self.assertEqual((await main.lecture_stream_health(9))["streams"][0]["stale_frames"], 1)
+            main.settings.auto_publish_interval = 0
+            self.detect.side_effect = None
+            self.detect.return_value = [self.face.translated(40, 0)]
+            await socket.frame(size=128)
+            result = await self.receive(socket, "faces")
+            self.assertEqual(result["tracks"][0]["id"], 1)
+            self.assertEqual(result["input_sequence"], 2)
+        self.publish.assert_not_awaited()
+
     async def test_nested_duplicate_is_removed_before_tracking_and_cropping(self):
         for expected in ([PRIMARY], [PRIMARY, NEIGHBOR]):
             with self.subTest(faces=len(expected)):

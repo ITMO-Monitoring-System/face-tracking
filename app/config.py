@@ -44,6 +44,11 @@ def parse_browser_detect_region(
 
 
 class Settings:
+    tracking_profile = os.getenv("TRACKING_PROFILE", "C").strip().upper()
+    if tracking_profile not in {"C", "D"}:
+        raise ValueError("TRACKING_PROFILE must be C or D")
+    profile_d = tracking_profile == "D"
+
     # Camera:
     # - "0" / "1" (как строка) -> локальная вебка
     # - "rtsp://..."          -> RTSP
@@ -99,14 +104,18 @@ class Settings:
     tile_detect_overlap: float = float(os.getenv("TILE_DETECT_OVERLAP", "0.3"))
     tile_detect_nms_iou: float = float(os.getenv("TILE_DETECT_NMS_IOU", "0.4"))
     tile_detect_min_face_px: int = int(os.getenv("TILE_DETECT_MIN_FACE_PX", "20"))
-    # Профиль C использует плитки на каждом обработанном кадре.
-    tile_detect_every_n_frames: int = int(os.getenv("TILE_DETECT_EVERY_N_FRAMES", "1"))
+    # Empty Compose overrides mean "use the selected profile's cadence".
+    tile_detect_every_n_frames = int(os.getenv("TILE_DETECT_EVERY_N_FRAMES") or (2 if profile_d else 1))
     # Detailed frame-level publication decisions are for an isolated diagnostic run only.
     browser_crop_diagnostics: bool = os.getenv("BROWSER_CROP_DIAGNOSTICS", "false").strip().lower() in {
         "1", "true", "yes", "y", "on",
     }
-    # Experimental; keep disabled until a labelled classroom clip validates it.
-    far_detect_regions = parse_far_detect_regions(os.getenv("FAR_DETECT_REGIONS", "[]"))
+    # On alternate frames focus on the upper rows. [] disables the extra passes.
+    far_detect_regions = parse_far_detect_regions(
+        os.getenv("FAR_DETECT_REGIONS") or (
+            "[[0,0.08,0.55,0.4],[0.45,0.08,0.55,0.4]]" if profile_d else "[]"
+        )
+    )
     # Optional normalized browser-only crop for a single short-range pass.
     browser_detect_region = parse_browser_detect_region(os.getenv("BROWSER_DETECT_REGION", "[]"))
     # Optional normalized bounds for the centers of new detections from that pass.

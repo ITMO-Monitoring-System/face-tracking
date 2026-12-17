@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import dist, isfinite
 from statistics import median
 from typing import List
@@ -19,10 +19,50 @@ class FaceBox:
     w: int
     h: int
     landmarks: tuple[tuple[float, float], ...] = ()
+    confidence: float = field(default=0.5, compare=False)
 
     def translated(self, x: int, y: int) -> FaceBox:
         return FaceBox(self.x + x, self.y + y, self.w, self.h,
-                       tuple((px + x, py + y) for px, py in self.landmarks))
+                       tuple((px + x, py + y) for px, py in self.landmarks), self.confidence)
+
+
+def _frontal_score(face: FaceBox) -> float:
+    """Estimate pose from eye tilt and the nose's offset along the eye line."""
+    if len(face.landmarks) != 3 or not all(isfinite(v) for p in face.landmarks for v in p):
+        return 0.5
+    left, right, nose = face.landmarks
+    span = dist(left, right)
+    if span < 2:
+        return 0.5
+    dx, dy = right[0] - left[0], right[1] - left[1]
+    nose_position = ((nose[0] - left[0]) * dx + (nose[1] - left[1]) * dy) / (span * span)
+    return max(0.0, 1.0 - 2 * abs(nose_position - 0.5) - abs(dy) / span)
+
+
+def face_quality(frame: np.ndarray, face: FaceBox) -> float:
+    """Heuristic [0, 1] for ranking fresh views of the same track in profile D."""
+    height, width = frame.shape[:2]
+    x1, y1 = max(0, face.x), max(0, face.y)
+    x2, y2 = min(width, face.x + face.w), min(height, face.y + face.h)
+    short_side = min(x2 - x1, y2 - y1)
+    if short_side < 3:
+        return 0.0
+
+    # Measure only the face. Background texture in the padded crop can mask blur.
+    region = frame[y1:y2, x1:x2]
+    if max(region.shape[:2]) > 64:
+        region = cv2.resize(region, (64, 64), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+    variance = float(cv2.Laplacian(gray, cv2.CV_32F).var())
+    sharpness = variance / (variance + 100.0)
+    exposure = 1.0 - abs(cv2.mean(gray)[0] - 127.5) / 127.5
+    size = min(1.0, short_side / 112.0)
+    confidence = min(1.0, max(0.0, face.confidence)) if isfinite(face.confidence) else 0.5
+    score = (0.30 * sharpness + 0.25 * _frontal_score(face) + 0.20 * size
+             + 0.15 * confidence + 0.10 * exposure)
+    if x1 == 0 or y1 == 0 or x2 == width or y2 == height:
+        score *= 0.8
+    return score
 
 
 @dataclass(frozen=True)
@@ -111,7 +151,8 @@ class FaceDetector:
                 # MediaPipe orders the points as right eye, left eye, nose, then others.
                 points = det.location_data.relative_keypoints[:3]
                 landmarks = tuple((point.x * w_img, point.y * h_img) for point in points)
-                faces.append(FaceBox(x, y, fw, fh, landmarks))
+                scores = getattr(det, "score", ())
+                faces.append(FaceBox(x, y, fw, fh, landmarks, scores[0] if scores else 0.5))
 
         return faces
 
@@ -419,7 +460,7 @@ class FaceDetector:
 
             crop_img = bgr[y1:y2, x1:x2]
             crop_box = FaceBox(x=x1, y=y1, w=(x2 - x1), h=(y2 - y1))
-            face_in_crop = FaceBox(x=f.x - x1, y=f.y - y1, w=f.w, h=f.h)
+            face_in_crop = f.translated(-x1, -y1)
 
             crops.append(FaceCrop(face=f, crop_box=crop_box, face_in_crop=face_in_crop, image=crop_img))
 

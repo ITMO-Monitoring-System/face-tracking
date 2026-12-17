@@ -169,6 +169,34 @@ class FacePublisher:
             event("tracking_queue_started", lecture_id)
             return binding
 
+    async def inspect_running_queue(self, lecture_id: str, run_id: str) -> LectureBinding:
+        """Inspect the existing input without changing its routing or admitting frames."""
+        if not self._conn or not self._channel or not self._exchange:
+            raise RuntimeError("publisher not connected")
+        queue_name = f"{self._queue_name(lecture_id)}.{run_id}"
+        # A failed passive lookup closes its AMQP channel. Isolate it from the
+        # shared publisher and never register the queue for automatic restore.
+        async with self._conn.channel(publisher_confirms=False) as probe:
+            existing = await probe.declare_queue(queue_name, passive=True, robust=False)
+            # The v1 recognizer consumes exclusively. A queue with no consumer
+            # can outlive the worker that reported a running session.
+            if existing.declaration_result.consumer_count != 1:
+                raise RuntimeError("recognizer consumer unavailable")
+        queue = await self._channel.get_queue(queue_name, ensure=False)
+        return LectureBinding(
+            lecture_id, run_id, queue_name, f"{self._routing_key(lecture_id)}.{run_id}",
+            queue, drain_version=1, admitted=False,
+        )
+
+    def admit_recovered(self, binding: LectureBinding) -> None:
+        """Commit a checked recovery under the caller's per-lecture operation lock."""
+        if (binding.lecture_id in self._bindings or self.is_lecture_ending(binding.lecture_id)
+                or binding.admission_closed.is_set() or binding.admitted):
+            raise ValueError("lecture_run_changed")
+        binding.admitted = True
+        self._bindings[binding.lecture_id] = binding
+        event("tracking_queue_recovered", binding.lecture_id, run_id=binding.run_id)
+
     async def recover_ending(self, lecture_id: str, run_id: str) -> LectureBinding:
         queue_name = f"{self._queue_name(lecture_id)}.{run_id}"
         # Never declare or restore the queue during recovery. Missing queues must
