@@ -44,6 +44,11 @@ def parse_browser_detect_region(
 
 
 class Settings:
+    tracking_profile = os.getenv("TRACKING_PROFILE", "").strip().upper() or "C"
+    if tracking_profile not in {"C", "D"}:
+        raise ValueError("TRACKING_PROFILE must be C or D")
+    profile_d = tracking_profile == "D"
+
     # Camera:
     # - "0" / "1" (как строка) -> локальная вебка
     # - "rtsp://..."          -> RTSP
@@ -91,22 +96,22 @@ class Settings:
 
     # Tiled detection: разбивает кадр на перекрывающиеся тайлы для нахождения мелких лиц.
     # Полезно при HD/FullHD разрешении в большой аудитории.
-    tile_detect_enabled: bool = os.getenv("TILE_DETECT_ENABLED", "true").strip().lower() in {
+    tile_detect_enabled: bool = (os.getenv("TILE_DETECT_ENABLED") or "true").strip().lower() in {
         "1", "true", "yes", "y", "on",
     }
-    tile_detect_cols: int = int(os.getenv("TILE_DETECT_COLS", "4"))
-    tile_detect_rows: int = int(os.getenv("TILE_DETECT_ROWS", "2"))
+    tile_detect_cols: int = int(os.getenv("TILE_DETECT_COLS") or "4")
+    tile_detect_rows: int = int(os.getenv("TILE_DETECT_ROWS") or "2")
     tile_detect_overlap: float = float(os.getenv("TILE_DETECT_OVERLAP", "0.3"))
     tile_detect_nms_iou: float = float(os.getenv("TILE_DETECT_NMS_IOU", "0.4"))
     tile_detect_min_face_px: int = int(os.getenv("TILE_DETECT_MIN_FACE_PX", "20"))
-    # Профиль C использует плитки на каждом обработанном кадре.
-    tile_detect_every_n_frames: int = int(os.getenv("TILE_DETECT_EVERY_N_FRAMES", "1"))
+    # Both profiles use the full grid unless explicitly configured otherwise.
+    tile_detect_every_n_frames = int(os.getenv("TILE_DETECT_EVERY_N_FRAMES") or "1")
     # Detailed frame-level publication decisions are for an isolated diagnostic run only.
     browser_crop_diagnostics: bool = os.getenv("BROWSER_CROP_DIAGNOSTICS", "false").strip().lower() in {
         "1", "true", "yes", "y", "on",
     }
-    # Experimental; keep disabled until a labelled classroom clip validates it.
-    far_detect_regions = parse_far_detect_regions(os.getenv("FAR_DETECT_REGIONS", "[]"))
+    # Optional passes only on frames without tiles.
+    far_detect_regions = parse_far_detect_regions(os.getenv("FAR_DETECT_REGIONS") or "[]")
     # Optional normalized browser-only crop for a single short-range pass.
     browser_detect_region = parse_browser_detect_region(os.getenv("BROWSER_DETECT_REGION", "[]"))
     # Optional normalized bounds for the centers of new detections from that pass.

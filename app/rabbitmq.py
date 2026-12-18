@@ -36,6 +36,12 @@ class LectureBinding:
     publish_counts: Counter = field(default_factory=Counter)
     stream_closures: set[asyncio.Event] = field(default_factory=set)
     admission_closed: asyncio.Event = field(default_factory=asyncio.Event)
+    recovered: bool = False
+    delivery_error: str | None = None
+
+
+class ConsumerUnavailable(RuntimeError):
+    """The input queue exists but has no unique consumer."""
 
 
 class CropPublishError(RuntimeError):
@@ -53,12 +59,14 @@ class FacePublisher:
         exchange_type: aio_pika.ExchangeType = aio_pika.ExchangeType.DIRECT,
         lecture_queue_template: str = "faces.queue.lecture.{lecture_id}",
         lecture_routing_key_template: str = "lecture.{lecture_id}.face",
+        fail_on_unroutable: bool = False,
     ):
         self._url = url
         self._exchange_name = exchange_name
         self._exchange_type = exchange_type
         self._lecture_queue_template = lecture_queue_template
         self._lecture_routing_key_template = lecture_routing_key_template
+        self._fail_on_unroutable = fail_on_unroutable
 
         self._conn: aio_pika.RobustConnection | None = None
         self._channel: aio_pika.abc.AbstractRobustChannel | None = None
@@ -169,6 +177,38 @@ class FacePublisher:
             event("tracking_queue_started", lecture_id)
             return binding
 
+    async def inspect_running_queue(self, lecture_id: str, run_id: str) -> LectureBinding:
+        """Passive AMQP declare checks the queue, not its bindings.
+
+        Never bind or send a probe. A mandatory return on real work fences
+        the whole recovered run, including sockets other than the sender.
+        """
+        if not self._conn or not self._channel or not self._exchange:
+            raise RuntimeError("publisher not connected")
+        queue_name = f"{self._queue_name(lecture_id)}.{run_id}"
+        # A failed passive lookup closes its AMQP channel. Isolate it from the
+        # shared publisher and never register the queue for automatic restore.
+        async with self._conn.channel(publisher_confirms=False) as probe:
+            existing = await probe.declare_queue(queue_name, passive=True, robust=False)
+            # The v1 recognizer consumes exclusively. A queue with no consumer
+            # can outlive the worker that reported a running session.
+            if existing.declaration_result.consumer_count != 1:
+                raise ConsumerUnavailable("recognizer consumer unavailable")
+        queue = await self._channel.get_queue(queue_name, ensure=False)
+        return LectureBinding(
+            lecture_id, run_id, queue_name, f"{self._routing_key(lecture_id)}.{run_id}",
+            queue, drain_version=1, admitted=False, recovered=True,
+        )
+
+    def admit_recovered(self, binding: LectureBinding) -> None:
+        """Commit a checked recovery under the caller's per-lecture operation lock."""
+        if (binding.lecture_id in self._bindings or self.is_lecture_ending(binding.lecture_id)
+                or binding.admission_closed.is_set() or binding.admitted):
+            raise ValueError("lecture_run_changed")
+        binding.admitted = True
+        self._bindings[binding.lecture_id] = binding
+        event("tracking_queue_recovered", binding.lecture_id, run_id=binding.run_id)
+
     async def recover_ending(self, lecture_id: str, run_id: str) -> LectureBinding:
         queue_name = f"{self._queue_name(lecture_id)}.{run_id}"
         # Never declare or restore the queue during recovery. Missing queues must
@@ -241,6 +281,9 @@ class FacePublisher:
             discarded("lecture_ending")
             raise RuntimeError("lecture_ending")
         if not binding.admitted:
+            if binding.delivery_error:
+                discarded("delivery_failed")
+                raise CropPublishError("delivery_failed")
             discarded("lecture_starting")
             raise RuntimeError("lecture_starting")
 
@@ -313,6 +356,12 @@ class FacePublisher:
                        "stream_id", "frame_sequence")
                       if metadata and key in metadata}
 
+        # A different publisher task may have received a return after this
+        # task was registered but before it got its first event loop turn.
+        if binding.delivery_error:
+            event("crop_discarded", lecture_id, run_id=binding.run_id, request_id=request_id,
+                  outcome="delivery_failed", **log_fields)
+            raise CropPublishError("delivery_failed")
         try:
             msg = self._message(lecture_id, request_id, jpeg_bytes, metadata)
         except Exception:
@@ -336,6 +385,13 @@ class FacePublisher:
         except Exception as exc:
             if isinstance(exc, PublishError):
                 outcome = "unroutable"
+                # This task owns the confirm even if its caller timed out or
+                # disconnected. Leave the binding registered for normal drain.
+                if (binding.recovered or self._fail_on_unroutable) and not binding.delivery_error:
+                    binding.delivery_error = outcome
+                    binding.admitted = False
+                    binding.admission_closed.set()
+                    event("tracking_delivery_failed", lecture_id, reason=outcome, **log_fields)
             elif isinstance(exc, DeliveryError) and isinstance(exc.frame, (Basic.Nack, Basic.Reject)):
                 outcome = "nack"
             elif isinstance(exc, TimeoutError):

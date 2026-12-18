@@ -7,8 +7,9 @@ import time
 import uuid
 from collections import Counter, deque
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from threading import Lock
+from time import monotonic
 from typing import Annotated, Any
 from urllib.parse import urlparse
 
@@ -29,13 +30,14 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from starlette.websockets import WebSocketState
 
-from .crop_queue import CropQueue, EarlyAttemptBudget
+from .crop_queue import CropQueue, EarlyAttemptBudget, publication_unknown
 from .camera import CameraWorker
 from .camera_telemetry import sender_stats
 from .camera_shift import BrowserCameraShift, BrowserRegion, Region
 from .config import settings
-from .detector import FaceBox, FaceDetector
+from .detector import FaceBox, FaceDetector, face_quality
 from .rabbitmq import FacePublisher, LectureBinding
+from .recovery import RecoveryError, inspect_running
 from .tracker import IoUTracker, Track, TrackedFace
 from .logging_utils import setup as setup_logging, event
 from .lecture_logging import ArchiveInterrupted, active_runs as active_archives, control as control_lecture_archive
@@ -86,6 +88,7 @@ publisher = FacePublisher(
     settings.exchange_name,
     lecture_queue_template=settings.lecture_queue_template,
     lecture_routing_key_template=settings.lecture_routing_key_template,
+    fail_on_unroutable=settings.profile_d,
 )
 
 # Трекер для кадров с серверной камеры.
@@ -114,8 +117,10 @@ def _detect_browser_faces(
 ) -> tuple[list[FaceBox], int]:
     # Keep full-frame, tile and local passes under the same lock, even on cancellation.
     measured = metrics if metrics is not None else {}
+    waiting = time.perf_counter()
     with _detector_lock:
         started = time.perf_counter()
+        measured["detector_wait_ms_total"] = (started - waiting) * 1000
         try:
             faces = detector.detect(frame, frame_number=frame_number)
             # None selects the configured region, so skip an invisible target explicitly.
@@ -414,6 +419,11 @@ async def _lecture_operation(lecture_id: str):
 
 
 _lecture_bearer = HTTPBearer(auto_error=False)
+_DELIVERY_FAILED_MESSAGE = "Кадры не доставляются. Завершите запуск лекции."
+
+
+def _delivery_failed(binding: LectureBinding | None) -> bool:
+    return getattr(binding, "delivery_error", None) == "unroutable"
 
 
 async def _owned_lecture_id(
@@ -538,6 +548,16 @@ async def _backend_drain_state(lecture_id: str, suffix: str) -> dict | None:
     raise HTTPException(status_code=503, detail="Backend не подтвердил протокол завершения запуска")
 
 
+async def _inspect_running(
+    lecture_id: str, run_id: str, *, existing: LectureBinding | None = None,
+) -> tuple[LectureBinding, dict | None]:
+    return await inspect_running(
+        publisher, lecture_id, run_id, client=app.state.http_client,
+        status_url=_recognizer_url("status"), archive_socket=settings.lecture_logging_socket,
+        backend_state=_backend_drain_state, existing=existing,
+    )
+
+
 @app.get("/api/lectures/{lecture_id}/run-state")
 async def lecture_run_state(numeric_id: Annotated[int, Depends(_owned_lecture_id)]) -> dict:
     lecture_id = str(numeric_id)
@@ -565,10 +585,23 @@ async def lecture_run_state(numeric_id: Annotated[int, Depends(_owned_lecture_id
             state = "stopping"
         can_resume = bool(state == "running" and binding and binding.run_id == run_id and binding.admitted
                           and lecture_id not in _failed_start_rollbacks and lecture_id not in _stop_attempts)
+        inspect_restart = (settings.profile_d and state == "running" and binding is None
+                           and lecture_id not in _failed_start_rollbacks and lecture_id not in _stop_attempts
+                           and lecture_id not in _archive_stops_pending)
 
     # Resume is a read-only inspect. Do not hold up stop if the socket is down.
     archive_unavailable = False
-    if can_resume and settings.lecture_logging_socket:
+    if inspect_restart:
+        # A GET may advertise recovery, but only an explicit same-run POST can admit frames.
+        try:
+            async with asyncio.timeout(3):
+                await _inspect_running(lecture_id, run_id)
+            can_resume = lecture_id not in _stop_attempts and lecture_id not in _archive_stops_pending
+        except RecoveryError as error:
+            archive_unavailable = error.reason == "archive_unavailable"
+        except TimeoutError:
+            can_resume = False
+    elif can_resume and settings.lecture_logging_socket:
         try:
             # Only this GET needs to fit the browser's shorter status check.
             async with asyncio.timeout(3):
@@ -586,7 +619,9 @@ async def lecture_run_state(numeric_id: Annotated[int, Depends(_owned_lecture_id
             archive_unavailable = False
     result = {"lecture_id": numeric_id, "run_id": run_id, "state": state,
               "cleanup_pending": state == "cleanup_pending", "can_resume": can_resume}
-    if archive_unavailable:
+    if _delivery_failed(binding):
+        result.update(can_resume=False, resume_block_reason="delivery_failed", delivery_error=binding.delivery_error)
+    elif archive_unavailable:
         result["resume_block_reason"] = "archive_unavailable"
     return result
 
@@ -612,7 +647,30 @@ async def _start_lecture(lecture_id: str, numeric_id: int, req: LectureStartRequ
     if not req.durable or req.auto_delete or req.expires_ms is not None or req.message_ttl_ms is not None:
         raise HTTPException(status_code=422, detail="Для надёжного завершения требуется постоянная очередь без TTL")
     current = publisher.lecture_binding(lecture_id)
-    if "expected_run_id" in req.model_fields_set and req.expected_run_id != (current.run_id if current else None):
+    if current is not None and "expected_run_id" in req.model_fields_set and req.expected_run_id != current.run_id:
+        raise HTTPException(status_code=409, detail="Запуск лекции уже изменился")
+    if _delivery_failed(current):
+        raise HTTPException(status_code=503, detail=_DELIVERY_FAILED_MESSAGE)
+    recover = req.expected_run_id is not None if current is None else current.recovered is True
+    if settings.profile_d and recover:
+        if archive_stop is not None:
+            raise HTTPException(status_code=409, detail="Запуск лекции уже завершён")
+        try:
+            # A second tab or a lost POST response must not start another
+            # recognizer or replace a run with outstanding confirms.
+            run_id = current.run_id if current else req.expected_run_id
+            recovered, archive = await _inspect_running(lecture_id, run_id, existing=current)
+            if current is None:
+                publisher.admit_recovered(recovered)
+        except RecoveryError as error:
+            event("lecture_recovery_blocked", lecture_id, reason=error.reason)
+            if error.reason == "run_changed":
+                raise HTTPException(status_code=409, detail="Запуск лекции уже изменился") from error
+            raise HTTPException(status_code=503, detail="Не удалось подтвердить активный запуск лекции.") from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail="Запуск лекции уже изменился") from error
+        return _start_response(recovered, archive, probe_sent=False, camera_warning=None, resumed=True)
+    if current is None and req.expected_run_id is not None:
         raise HTTPException(status_code=409, detail="Запуск лекции уже изменился")
     starting_new_run = current is None
     if starting_new_run:
@@ -674,29 +732,40 @@ async def _start_lecture(lecture_id: str, numeric_id: int, req: LectureStartRequ
         if isinstance(e, (HTTPException, asyncio.CancelledError)):
             raise
         raise HTTPException(status_code=502, detail=f"connect_service_error: {type(e).__name__}") from e
+    if _delivery_failed(binding):
+        raise HTTPException(status_code=503, detail=_DELIVERY_FAILED_MESSAGE)
     binding.admitted = True
 
     probe_sent = False
     camera_warning = None
-    try:
-        frame, ts = await _wait_for_camera_frame(timeout_seconds=settings.lecture_start_ready_timeout_seconds)
-        jpeg = camera.encode_jpeg(frame, settings.jpeg_quality_crops)
-        await publisher.publish_face_jpeg(lecture_id, jpeg, metadata={
-            "type": "probe", "ts": ts, "camera_source": "server", "lecture_id": lecture_id,
-        }, run_id=binding.run_id)
-        probe_sent = True
-    except Exception as error:
-        camera_warning = f"camera_not_ready: {type(error).__name__}"
+    if not settings.profile_d or camera.enabled():
+        try:
+            frame, ts = await _wait_for_camera_frame(timeout_seconds=settings.lecture_start_ready_timeout_seconds)
+            jpeg = camera.encode_jpeg(frame, settings.jpeg_quality_crops)
+            await publisher.publish_face_jpeg(lecture_id, jpeg, metadata={
+                "type": "probe", "ts": ts, "camera_source": "server", "lecture_id": lecture_id,
+            }, run_id=binding.run_id)
+            probe_sent = True
+        except Exception as error:
+            if _delivery_failed(binding):
+                raise HTTPException(status_code=503, detail=_DELIVERY_FAILED_MESSAGE) from error
+            camera_warning = f"camera_not_ready: {type(error).__name__}"
 
     event("lecture_started", lecture_id, probe_sent=probe_sent, run_id=binding.run_id,
           archive_session_id=archive["session_id"] if archive else None)
+    return _start_response(binding, archive, probe_sent=probe_sent, camera_warning=camera_warning)
+
+
+def _start_response(binding: LectureBinding, archive: dict | None, *, probe_sent: bool,
+                    camera_warning: str | None, resumed: bool = False) -> dict:
     return {
         "ok": True,
-        "lecture_id": lecture_id,
+        "lecture_id": binding.lecture_id,
+        **({"resumed": True} if resumed else {}),
         "run_id": binding.run_id,
         "queue": binding.queue_name,
         "routing_key": binding.routing_key,
-        "notified_external_service": True,
+        "notified_external_service": not resumed,
         "probe_sent": probe_sent,
         "camera_ready": probe_sent,
         "camera_source": _normalize_source_value(camera.source),
@@ -1016,12 +1085,59 @@ async def publish_current_faces(lecture_id: str) -> dict:
 # WebSocket stream
 # ──────────────────────────────────────────────
 
+_MAX_FRAME_AGE = 1.0
+
+
+def _p95(values: deque[float]) -> float | None:
+    return sorted(values)[math.ceil(len(values) * .95) - 1] if values else None
+
+
+@dataclass
+class _StreamHealth:
+    queue: CropQueue | None
+    started: float = field(default_factory=lambda: monotonic())
+    last_frame: float | None = None
+    last_result: float | None = None
+    stale_frames: int = 0
+    decode_errors: int = 0
+
+    def stalled(self) -> bool:
+        return monotonic() - (self.last_frame if self.last_frame is not None else self.started) >= 3
+
+    def snapshot(self) -> dict:
+        now = monotonic()
+        return {
+            "last_frame_age_ms": round((now - self.last_frame) * 1000) if self.last_frame is not None else None,
+            "last_result_age_ms": round((now - self.last_result) * 1000) if self.last_result is not None else None,
+            "stalled": self.stalled(),
+            "stale_frames": self.stale_frames, "decode_errors": self.decode_errors,
+            "crop_queue": self.queue.telemetry(expire=False) if self.queue else None,
+        }
+
+
+_stream_health: dict[tuple[str, str, str], _StreamHealth] = {}
+
+
+@app.get("/api/lectures/{lecture_id}/stream-health")
+async def lecture_stream_health(numeric_id: Annotated[int, Depends(_owned_lecture_id)]) -> dict:
+    lecture_id = str(numeric_id)
+    binding = publisher.lecture_binding(lecture_id)
+    if _delivery_failed(binding):
+        return {"lecture_id": numeric_id, "run_id": binding.run_id, "profile": settings.tracking_profile,
+                "streams": [], "delivery_error": binding.delivery_error}
+    run_id = binding.run_id if binding and binding.admitted else None
+    streams = [{"stream_id": sid, **health.snapshot()}
+               for (lid, rid, sid), health in _stream_health.items() if lid == lecture_id and rid == run_id]
+    return {"lecture_id": numeric_id, "run_id": run_id, "profile": settings.tracking_profile, "streams": streams}
+
+
 @dataclass(frozen=True)
 class _BrowserFrame:
     image: np.ndarray
     ts: float
     sequence: int
     input_sequence: int
+    received_at: float
 
 
 @dataclass(frozen=True)
@@ -1043,6 +1159,15 @@ async def ws_stream(ws: WebSocket) -> None:
 
     binding = publisher.lecture_binding(lecture_id)
     requested_run = ws.query_params.get("run_id")
+
+    async def close_delivery_failure() -> None:
+        await ws.send_json({"type": "error", "error": "delivery_failed", "delivery_error": binding.delivery_error,
+                            "lecture_id": lecture_id, "run_id": binding.run_id})
+        await ws.close(code=1008, reason=_DELIVERY_FAILED_MESSAGE)
+
+    if _delivery_failed(binding) and requested_run in (None, binding.run_id):
+        await close_delivery_failure()
+        return
     if (binding is None or not binding.admitted or publisher.is_lecture_ending(lecture_id)
             or (requested_run is not None and binding.run_id != requested_run)):
         await ws.send_text(json.dumps({"type": "error", "error": "lecture_not_started", "lecture_id": lecture_id}))
@@ -1051,16 +1176,19 @@ async def ws_stream(ws: WebSocket) -> None:
 
     def run_accepts_frames() -> bool:
         current = publisher.lecture_binding(lecture_id)
-        return current is not None and current.run_id == binding.run_id and not publisher.is_lecture_ending(lecture_id)
+        return current is binding and binding.admitted and not publisher.is_lecture_ending(lecture_id)
 
     stream_id = uuid.uuid4().hex[:12]
-    event("camera_stream_opened", lecture_id, run_id=binding.run_id, stream_id=stream_id)
+    profile_d = settings.profile_d
+    event("camera_stream_opened", lecture_id, run_id=binding.run_id, stream_id=stream_id,
+          profile=settings.tracking_profile)
     publish_full_frame = settings.publish_mode == "frame"
     frame_tracker = IoUTracker(
         iou_threshold=settings.tracker_iou_threshold,
         republish_interval=settings.tracker_republish_interval,
         max_age=settings.tracker_max_age,
         fallback_max_age=0.6,
+        profile_d=profile_d,
     )
     # Display IDs remain available when publication filtering is disabled.
     stream_tracker = frame_tracker if settings.tracker_enabled and not publish_full_frame else None
@@ -1069,7 +1197,7 @@ async def ws_stream(ws: WebSocket) -> None:
         lecture_id=lecture_id, run_id=binding.run_id, publisher=publisher, tracker=frame_tracker,
         encode=lambda pixels: camera.encode_jpeg(pixels, settings.jpeg_quality_crops),
         budget=_early_budgets.setdefault((lecture_id, binding.run_id), EarlyAttemptBudget()),
-        clock=lambda: time.time(),
+        clock=lambda: time.time(), profile_d=profile_d, max_age=_MAX_FRAME_AGE,
     ) if stream_tracker is not None else None
     queue_key = (lecture_id, binding.run_id)
     if crop_queue is not None:
@@ -1092,7 +1220,7 @@ async def ws_stream(ws: WebSocket) -> None:
                 raise WebSocketDisconnect(code=1006) from error
             raise
 
-    stats = {"frames_received": 0, "bytes_received": 0, "frames_processed": 0,
+    stats = {"frames_received": 0, "bytes_received": 0, "frames_processed": 0, "stale_frames": 0,
              "frames_dropped": 0, "detect_passes": 0, "faces_detected": 0,
              "frames_without_face": 0, "binary_messages_received": 0, "binary_bytes_received": 0,
              "frames_decoded": 0, "decode_errors": 0, "decode_ms_total": 0.0, "decode_ms_max": 0.0,
@@ -1115,6 +1243,9 @@ async def ws_stream(ws: WebSocket) -> None:
     stream_started = asyncio.get_running_loop().time()
     window_started = stream_started
     detection_durations: deque[float] = deque(maxlen=1024)
+    detector_waits: deque[float] = deque(maxlen=1024)
+    result_durations: deque[float] = deque(maxlen=1024)
+    health = _StreamHealth(crop_queue)
 
     def count(**values: int | float) -> None:
         for key, value in values.items():
@@ -1128,11 +1259,13 @@ async def ws_stream(ws: WebSocket) -> None:
               window_seconds=round(now - window_started, 3), final_window=final,
               stream_uptime_seconds=round(now - stream_started, 3),
               frame_wh=[browser_frame.image.shape[1], browser_frame.image.shape[0]] if browser_frame is not None else None,
-              detection_ms_p95=sorted(detection_durations)[math.ceil(len(detection_durations) * .95) - 1]
-                  if detection_durations else None,
+              detection_ms_p95=_p95(detection_durations), detector_wait_ms_p95=_p95(detector_waits),
+              receive_to_result_ms_p95=_p95(result_durations), stalled=health.stalled(),
               crop_queue=crop_queue.telemetry() if crop_queue else None, **stats)
         if not final:
             detection_durations.clear()
+            detector_waits.clear()
+            result_durations.clear()
             stats.update({key: 0 for key in stats})
             window_started = now
 
@@ -1141,12 +1274,31 @@ async def ws_stream(ws: WebSocket) -> None:
     manual_requests: deque[int] = deque()
     work_ready = asyncio.Event()
 
+    # Full-frame and untracked publishing bypass CropQueue. Remember an
+    # uncertain hand-off until the next frame so recognize_now cannot replay it.
+    direct_unknown: tuple[int, dict] | None = None
+
     async def _publish_detected_frame(detection: _BrowserDetection) -> dict:
         frame = detection.frame
+        if direct_unknown is not None and direct_unknown[0] == frame.sequence:
+            return direct_unknown[1]
         faces = detection.faces
         result = {"published": 0, "faces": len(faces), "ts": frame.ts, "lecture_id": lecture_id}
         if not faces:
             return result
+
+        async def publish_direct(jpeg, metadata, mode, confirmed):
+            nonlocal direct_unknown
+            if profile_d and monotonic() - frame.received_at >= _MAX_FRAME_AGE:
+                return {**result, "published": confirmed, "status": "expired", "mode": mode}
+            try:
+                await publisher.publish_face_jpeg(lecture_id, jpeg, metadata=metadata, run_id=binding.run_id)
+            except Exception as exc:
+                if not profile_d or not publication_unknown(exc):
+                    raise
+                partial = {**result, "published": confirmed, "status": "publish_unknown", "mode": mode}
+                direct_unknown = (frame.sequence, partial)
+                return partial
 
         h_frame, w_frame = frame.image.shape[:2]
         frame_metadata = {
@@ -1167,8 +1319,8 @@ async def ws_stream(ws: WebSocket) -> None:
                 "faces_bboxes": [[f.x, f.y, f.w, f.h] for f in faces],
                 "faces": len(faces),
             }
-            await publisher.publish_face_jpeg(lecture_id, jpeg, metadata=metadata, run_id=binding.run_id)
-            return {**result, "published": 1, "mode": "frame"}
+            partial = await publish_direct(jpeg, metadata, "frame", 0)
+            return partial or {**result, "published": 1, "mode": "frame"}
 
         candidates: list[tuple[FaceBox, int | None]]
         if stream_tracker is not None:
@@ -1210,7 +1362,9 @@ async def ws_stream(ws: WebSocket) -> None:
             }
             if track_id is not None:
                 metadata["track_id"] = track_id
-            await publisher.publish_face_jpeg(lecture_id, jpeg, metadata=metadata, run_id=binding.run_id)
+            partial = await publish_direct(jpeg, metadata, "faces", published)
+            if partial:
+                return partial
             if stream_tracker is not None and track_id is not None:
                 stream_tracker.mark_published([track_id])
             published += 1
@@ -1264,8 +1418,10 @@ async def ws_stream(ws: WebSocket) -> None:
                 "crop_bbox": [fc.crop_box.x, fc.crop_box.y, fc.crop_box.w, fc.crop_box.h],
                 "crop_wh": [w_crop, h_crop],
             }
+            quality = face_quality(frame.image, tracked.face) if profile_d and not manual and previous is None else 0.0
             future = crop_queue.submit(fc.image, metadata, track_id=tracked.track_id,
-                                       sequence=frame.sequence, manual=manual)
+                                       sequence=frame.sequence, manual=manual, quality=quality,
+                                       frame_received_at=frame.received_at)
             futures.append(future)
             # submit may expire "previous" before deduplicating. Compare the returned
             # future to distinguish a promoted/reused work item from a new request.
@@ -1290,6 +1446,8 @@ async def ws_stream(ws: WebSocket) -> None:
             result = {**result, "published": statuses.count("confirmed")}
             if any(status != "confirmed" for status in statuses):
                 result["statuses"] = statuses
+            if profile_d and "expired" in statuses:
+                result["status"] = "expired"
             error = "publish_failed" if "publish_failed" in statuses else None
         except TimeoutError:
             result = {**result, "published": sum(f.done() and f.result() == "confirmed" for f in futures),
@@ -1315,7 +1473,21 @@ async def ws_stream(ws: WebSocket) -> None:
         send_shift = settings.browser_camera_shift_enabled
         send_projection = settings.browser_fresh_projection_enabled
         camera_shift = (BrowserCameraShift(follow_region=window is not None)
-                        if window is not None or send_shift or send_projection else None)
+                        if profile_d or window is not None or send_shift or send_projection else None)
+        last_stale_sequence = 0
+
+        async def discard_stale(frame: _BrowserFrame) -> None:
+            nonlocal last_started_sequence, last_stale_sequence, detection
+            if frame.sequence != last_stale_sequence:
+                last_stale_sequence = frame.sequence
+                count(stale_frames=1)
+                health.stale_frames += 1
+            last_started_sequence = frame.sequence
+            detection = None
+            while manual_requests and manual_requests[0] <= frame.sequence:
+                manual_requests.popleft()
+                await send({"type": "error", "error": "stale_frame", "lecture_id": lecture_id})
+
         while run_accepts_frames():
             frame = browser_frame
             now = loop.time()
@@ -1332,12 +1504,15 @@ async def ws_stream(ws: WebSocket) -> None:
 
             frame_started = loop.time()
             fresh_frame = frame.sequence > last_started_sequence
+            if profile_d and monotonic() - frame.received_at >= _MAX_FRAME_AGE:
+                await discard_stale(frame)
+                continue
             if detection is None or fresh_frame:
                 last_started_sequence = frame.sequence
                 processed_frame_number += 1
                 recent = frame_tracker.recent_tracks(ts=frame.ts) if stream_tracker is not None else None
                 measured: dict[str, int | float] = {}
-                shift = None
+                shift_px = None
                 try:
                     if camera_shift is not None:
                         motion_started = time.perf_counter()
@@ -1349,6 +1524,13 @@ async def ws_stream(ws: WebSocket) -> None:
                                         camera_motion_ms_max=motion_ms)
                         if window is not None:
                             region = window.update(camera_shift.status, shift)
+                        # Only a measured step from the last tracked input can move IDs.
+                        # Region re-anchoring and browser extrapolation are independent.
+                        hint = camera_shift.hint
+                        if (profile_d and hint and detection is not None and
+                                hint["from_input_sequence"] == detection.frame.input_sequence):
+                            height, width = frame.image.shape[:2]
+                            shift_px = (hint["dx"] * width, hint["dy"] * height)
                     faces, roi_after_id = await asyncio.to_thread(
                         _detect_browser_faces, frame.image, recent, roi_after_id, measured,
                         frame_number=processed_frame_number, region=region,
@@ -1364,9 +1546,18 @@ async def ws_stream(ws: WebSocket) -> None:
                 if not run_accepts_frames():
                     return
                 detection_durations.append(elapsed)
+                detector_waits.append(measured.get("detector_wait_ms_total", 0.0))
                 count(**measured, detection_ms_max=elapsed)
-                tracked_faces = frame_tracker.update(faces, ts=frame.ts)
+                if profile_d and monotonic() - frame.received_at >= _MAX_FRAME_AGE:
+                    await discard_stale(frame)
+                    continue
+                tracked_faces = frame_tracker.update(
+                    faces, ts=frame.ts, shift_px=shift_px,
+                    input_sequence=frame.input_sequence, received_at=frame.received_at,
+                )
                 detection = _BrowserDetection(frame, faces, tracked_faces)
+                health.last_result = monotonic()
+                result_durations.append((health.last_result - frame.received_at) * 1000)
                 count(detect_passes=1, frames_processed=1, faces_detected=len(faces), frames_without_face=int(not faces))
 
                 # Браузер рисует нормализованные рамки поверх собственного видео.
@@ -1399,6 +1590,9 @@ async def ws_stream(ws: WebSocket) -> None:
                         crop_decision(detection, fresh_frame, Counter(stream_closed_before_queue=1))
                     raise
 
+            if profile_d and monotonic() - frame.received_at >= _MAX_FRAME_AGE:
+                await discard_stale(frame)
+                continue
             face_count = len(detection.faces)
             current_time = loop.time()
             interval = settings.auto_publish_interval
@@ -1474,12 +1668,19 @@ async def ws_stream(ws: WebSocket) -> None:
 
             # Binary message = JPEG frame from browser camera
             if ws_type == "websocket.receive" and msg.get("bytes") is not None:
+                received_at = monotonic()
+                received_ts = time.time() if profile_d else None
                 raw = msg["bytes"]
                 count(binary_messages_received=1, binary_bytes_received=len(raw))
                 decode_started = time.perf_counter()
                 try:
                     arr = np.frombuffer(raw, dtype=np.uint8)
-                    decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                    if profile_d:
+                        decoded = await asyncio.to_thread(cv2.imdecode, arr, cv2.IMREAD_COLOR)
+                        if not run_accepts_frames():
+                            return
+                    else:
+                        decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
                 except cv2.error:
                     decoded = None
                 elapsed = (time.perf_counter() - decode_started) * 1000
@@ -1489,11 +1690,16 @@ async def ws_stream(ws: WebSocket) -> None:
                     previous_sequence = browser_frame.sequence if browser_frame is not None else 0
                     if previous_sequence > last_started_sequence:
                         count(frames_dropped=1)
-                    browser_frame = _BrowserFrame(decoded, time.time(), previous_sequence + 1, int(totals["binary_messages_received"]))
+                    health.last_frame = received_at
+                    browser_frame = _BrowserFrame(
+                        decoded, received_ts if profile_d else time.time(), previous_sequence + 1,
+                        int(totals["binary_messages_received"]), received_at,
+                    )
                     count(frames_received=1, bytes_received=len(raw))
                     work_ready.set()
                 else:
                     count(decode_errors=1)
+                    health.decode_errors += 1
                 continue
 
             # Text message = JSON command
@@ -1551,6 +1757,8 @@ async def ws_stream(ws: WebSocket) -> None:
         tasks.append(asyncio.create_task(binding.admission_closed.wait()))
     client = getattr(app.state, "http_client", None)
     feedback_task = asyncio.create_task(poll_feedback(client, crop_queue)) if client is not None and crop_queue else None
+    health_key = (lecture_id, binding.run_id, stream_id)
+    _stream_health[health_key] = health
     try:
         done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in done:
@@ -1576,8 +1784,12 @@ async def ws_stream(ws: WebSocket) -> None:
                 await asyncio.gather(*replies, return_exceptions=True)
             if not run_accepts_frames() and ws.client_state == WebSocketState.CONNECTED:
                 with suppress(RuntimeError, WebSocketDisconnect):
-                    await ws.close(code=1008)
+                    if _delivery_failed(binding):
+                        await close_delivery_failure()
+                    else:
+                        await ws.close(code=1008)
         finally:
+            _stream_health.pop(health_key, None)
             log_frame_counts(final=True)
             event("camera_stream_closed", lecture_id, run_id=binding.run_id, stream_id=stream_id)
             if stream_closed is not None:

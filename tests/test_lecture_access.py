@@ -80,6 +80,16 @@ class LectureAccessTest(unittest.TestCase):
         self.start.assert_not_awaited()
         self.stop.assert_not_awaited()
 
+    def test_only_the_lecture_owner_can_read_stream_health(self):
+        path = "/api/lectures/9/stream-health"
+        self.assertEqual(self.client.get(path).status_code, 401)
+        for token in ("student", "other", "admin"):
+            self.assertEqual(self.client.get(path, headers={"Authorization": f"Bearer {token}"}).status_code, 403)
+        response = self.client.get(path, headers={"Authorization": "Bearer owner"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["streams"], [])
+        self.assertIsNone(response.json()["run_id"])
+
     def test_run_state_checks_owner_requires_consistent_snapshot_and_never_acts(self):
         path = "/api/lectures/9/run-state"
         def read(token="owner"):

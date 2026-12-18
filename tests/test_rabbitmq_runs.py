@@ -415,7 +415,19 @@ class ProtectedRunTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.publisher.lecture_binding("9"), self.run)
         self.assertFalse(self.run.admission_closed.is_set())
         self.publisher._bindings.clear()
+        checks = []
+
+        def changed_run(request):
+            checks.append((request.method, request.url.path))
+            return httpx.Response(200, json={
+                "lecture_id": 9, "drain_version": 1, "run_id": "7c8b7173-447c-4102-889b-96940574f684",
+                "state": "running", "cleanup_pending": False,
+            })
+
+        client = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(changed_run)))
+        self.enterContext(patch.object(main.app.state, "http_client", client, create=True))
         with self.assertRaises(main.HTTPException) as conflict:
             await main._start_lecture("9", 9, main.LectureStartRequest(expected_run_id=self.run.run_id))
         self.assertEqual(conflict.exception.status_code, 409)
+        self.assertEqual(checks, [("GET", "/api/service/lecture/9/run-state")] if main.settings.profile_d else [])
         self.archive.assert_not_awaited()
