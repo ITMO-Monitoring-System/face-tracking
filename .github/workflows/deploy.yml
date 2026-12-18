@@ -55,8 +55,13 @@ jobs:
         run: docker run --rm --entrypoint python itmo-ci:test -c 'from app.detector import FaceDetector; from app.rabbitmq import FacePublisher'
       - name: Run tracking, stream, queue and lecture tests in the Linux image
         run: |
-          docker run --rm --entrypoint python -v "$GITHUB_WORKSPACE/tests:/app/tests:ro" itmo-ci:test \
-            -m unittest discover -s tests
+          status=0
+          for profile in C D; do
+            echo "TRACKING_PROFILE=$profile"
+            docker run --rm --entrypoint python -e TRACKING_PROFILE="$profile" \
+              -v "$GITHUB_WORKSPACE/tests:/app/tests:ro" itmo-ci:test -m unittest discover -s tests || status=1
+          done
+          exit "$status"
 
   publish:
     name: Publish to GHCR

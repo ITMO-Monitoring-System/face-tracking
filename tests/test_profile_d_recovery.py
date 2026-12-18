@@ -1,12 +1,13 @@
 import asyncio
+import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
-from aiormq.exceptions import ChannelNotFoundEntity
+from aiormq.exceptions import ChannelNotFoundEntity, PublishError
 from pamqp.commands import Basic
 
-from app.rabbitmq import FacePublisher
+from app.rabbitmq import CropPublishError, FacePublisher
 from app.recovery import RecoveryError, inspect_running
 
 
@@ -78,7 +79,7 @@ class RestartRecoveryTests(unittest.IsolatedAsyncioTestCase):
             await self.inspect()
         self.probe.declare_queue.side_effect = None
         self.probe.declare_queue.return_value.declaration_result.consumer_count = 0
-        with self.assertRaises(RecoveryError):
+        with self.assertRaisesRegex(RecoveryError, "consumer_missing"):
             await self.inspect()
         self.publisher._channel.get_queue.assert_not_awaited()
         self.assert_no_activation()
@@ -213,6 +214,99 @@ class RestartRecoveryTests(unittest.IsolatedAsyncioTestCase):
         response = await client.post("start", json={"expected_run_id": self.run_id})
         self.assertEqual(response.status_code, 409)
         self.assert_no_activation()
+
+    async def test_return_after_socket_cancellation_blocks_senders_and_preserves_drain(self):
+        client = await self.lecture_client()
+        resume = {"expected_run_id": self.run_id}
+        self.assertTrue((await client.post("start", json=resume)).json()["resumed"])
+        binding = self.publisher.lecture_binding("12")
+        self.assertTrue((await client.post("start", json=resume)).json()["resumed"])
+        self.assertIs(self.publisher.lecture_binding("12"), binding)
+        self.publisher._channel.declare_queue.assert_not_called()
+        started, returned = asyncio.Event(), asyncio.Event()
+
+        async def no_route(*args, **kwargs):
+            self.assertTrue(kwargs["mandatory"])
+            started.set()
+            await returned.wait()
+            message = MagicMock(delivery=Basic.Return(reply_text="NO_ROUTE", routing_key=binding.routing_key))
+            raise PublishError(message, Basic.Return())
+
+        publish = self.publisher._exchange.publish
+        publish.side_effect = no_route
+        sender = asyncio.create_task(self.publisher.publish_face_jpeg("12", b"crop", {}, run_id=self.run_id))
+        await asyncio.wait_for(started.wait(), 2)
+        sender.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await sender
+        self.assertTrue(binding.admitted)
+        returned.set()
+        await asyncio.wait_for(binding.admission_closed.wait(), 2)
+        self.assertFalse(binding.admitted)
+        self.assertFalse(self.publisher.is_lecture_ending("12"))
+        self.assertEqual(binding.publish_counts["unroutable"], 1)
+        self.assertEqual(binding.publish_counts["confirmed"], 0)
+        with self.assertRaises(CropPublishError) as refused:
+            await self.publisher.publish_face_jpeg("12", b"late", {}, run_id=self.run_id)
+        self.assertEqual(refused.exception.outcome, "delivery_failed")
+        publish.assert_awaited_once()
+        state = (await client.get("run-state")).json()
+        self.assertFalse(state["can_resume"])
+        self.assertEqual(state["resume_block_reason"], "delivery_failed")
+        health = (await client.get("stream-health")).json()
+        self.assertEqual(health["delivery_error"], "unroutable")
+        self.assertEqual(health["run_id"], self.run_id)
+        self.assertEqual(health["streams"], [])
+        self.assertEqual((await client.post("start", json=resume)).status_code, 503)
+        self.assertEqual((await client.post("start", json={"expected_run_id": self.other})).status_code, 409)
+        self.publisher.begin_end_lecture("12", self.run_id)
+        await self.publisher.seal_run(binding)
+        binding.queue.unbind.assert_awaited_once()
+
+    async def test_nack_is_not_evidence_of_a_missing_route(self):
+        candidate, _ = await self.inspect()
+        self.publisher.admit_recovered(candidate)
+        self.publisher._exchange.publish.return_value = Basic.Nack()
+        with self.assertRaises(CropPublishError) as failed:
+            await self.publisher.publish_face_jpeg("12", b"jpeg", {}, run_id=self.run_id)
+        self.assertEqual(failed.exception.outcome, "nack")
+        self.assertIsNone(candidate.delivery_error)
+        self.assertTrue(candidate.admitted)
+        self.assertFalse(candidate.admission_closed.is_set())
+
+    async def test_unroutable_notifies_idle_and_new_sockets_without_reopening_run(self):
+        from app import main
+
+        client = await self.lecture_client()
+        await client.post("start", json={"expected_run_id": self.run_id})
+        binding = self.publisher.lecture_binding("12")
+
+        async def connect():
+            scope = {"type": "websocket", "path": "/ws/stream", "headers": [],
+                     "query_string": f"lecture_id=12&run_id={self.run_id}".encode()}
+            receive, send = asyncio.Queue(), asyncio.Queue()
+            await receive.put({"type": "websocket.connect"})
+            task = asyncio.create_task(main.app(scope, receive.get, send.put))
+            self.addCleanup(task.cancel)
+            self.assertEqual((await asyncio.wait_for(send.get(), 2))["type"], "websocket.accept")
+            return task, send
+
+        first, second = await connect(), await connect()
+        message = MagicMock(delivery=Basic.Return(reply_text="NO_ROUTE", routing_key=binding.routing_key))
+        self.publisher._exchange.publish.side_effect = PublishError(message, Basic.Return())
+        with self.assertRaises(CropPublishError):
+            await self.publisher.publish_face_jpeg("12", b"crop", {}, run_id=self.run_id)
+        for task, send in (first, second, await connect()):
+            await asyncio.wait_for(task, 2)
+            error = json.loads(send.get_nowait()["text"])
+            self.assertEqual(error["error"], "delivery_failed")
+            self.assertEqual(error["delivery_error"], "unroutable")
+            self.assertEqual(error["run_id"], self.run_id)
+            close = send.get_nowait()
+            self.assertEqual((close["type"], close["code"]), ("websocket.close", 1008))
+            self.assertTrue(close["reason"])
+        self.assertFalse(binding.stream_closures)
+        self.assertNotIn(("12", self.run_id), main._crop_queues)
 
     async def test_archive_unavailable_blocks_get_and_post_without_side_effects(self):
         client = await self.lecture_client()

@@ -22,6 +22,7 @@ from .detector import FaceBox
 
 
 EARLY_ATTEMPTS_PER_SECOND = 15
+_MAX_ASSOCIATION_AGE = 0.6
 
 
 def _iou(a: FaceBox, b: FaceBox) -> float:
@@ -68,6 +69,8 @@ class Track:
     early_outcomes: dict[int, str] = field(default_factory=dict)
     feedback_retry_used: bool = False
     early_window: float = 2.0
+    # D only: association coordinates can differ from the last real observation.
+    matching_bbox: FaceBox | None = None
 
 
 @dataclass
@@ -101,24 +104,36 @@ class IoUTracker:
         self._max_age = float(max_age)
         self._fallback_max_age = fallback_max_age
         self._profile_d = profile_d
-        self._previous_frame_ts: float | None = None
+        self._last_input: tuple[int, float] | None = None
         self._tracks: dict[int, Track] = {}
         self._next_id: int = 1
         self._lock = Lock()
 
     def update(self, faces: List[FaceBox], ts: float | None = None,
-               shift_px: tuple[float, float] | None = None) -> List[TrackedFace]:
+               shift_px: tuple[float, float] | None = None, *,
+               input_sequence: int | None = None, received_at: float | None = None) -> List[TrackedFace]:
         """Сопоставить текущие faces с треками. Вернуть TrackedFace со флагом публикации."""
         now = float(ts) if ts is not None else time.time()
         results: List[TrackedFace] = []
 
         with self._lock:
+            # Only inputs reaching the tracker count. Motion estimation may have
+            # already seen a JPEG that was discarded before this update.
+            if self._profile_d and input_sequence is not None:
+                arrival = received_at if received_at is not None else now
+                if self._last_input is not None:
+                    previous, previous_at = self._last_input
+                    if (input_sequence != previous + 1
+                            or not previous_at <= arrival <= previous_at + _MAX_ASSOCIATION_AGE):
+                        # Never recycle IDs while old recognition replies can arrive.
+                        self._tracks.clear()
+                self._last_input = (input_sequence, arrival)
+
             expired = [tid for tid, tr in self._tracks.items() if now - tr.last_seen_ts > self._max_age]
             for tid in expired:
                 del self._tracks[tid]
 
             assigned = self._assign(faces, now, shift_px)
-            self._previous_frame_ts = now
             for index, face in enumerate(faces):
                 tid = assigned.get(index)
                 if tid is None:
@@ -142,40 +157,61 @@ class IoUTracker:
 
         return results
 
-    def _matching_boxes(self, tracks, faces, now, shift_px) -> list[FaceBox]:
-        boxes = [track.bbox for track in tracks]
-        if (not self._profile_d or shift_px is None or self._previous_frame_ts is None
-                or not 0 <= now - self._previous_frame_ts <= 0.6
-                or not all(math.isfinite(value) for value in shift_px)):
-            return boxes
+    @staticmethod
+    def _matching_box(track: Track, now: float, shift_px: tuple[float, float] | None) -> FaceBox | None:
+        # A measured shift spans exactly one frame pair. Move every previous
+        # observation into current coordinates without moving the actual crop.
+        # Small steps below the motion threshold can add up to a full seat.
+        # This limit applies even to exact IoU hits without a shift hint.
+        if not track.last_seen_ts <= now <= track.last_seen_ts + _MAX_ASSOCIATION_AGE:
+            return None
+        box = track.bbox
+        if shift_px is not None and shift_px != (0, 0):
+            if track.miss_count or not math.hypot(*shift_px) <= 4 * max(box.w, box.h):
+                return None
+            return box.translated(round(shift_px[0]), round(shift_px[1]))
+        if not track.miss_count:
+            return box
+        # After the camera stops a neighbor may briefly reappear where the
+        # last measured step placed it. Never project a missed track again.
+        return track.matching_bbox
 
-        # The camera estimate spans exactly two frames. Never extrapolate missed
-        # tracks, move stored observations or apply an ambiguous projected match.
-        dx, dy = shift_px
-        projected = {}
-        candidates = {}
+    def _assign_profile_d(self, faces: List[FaceBox], now: float,
+                          shift_px: tuple[float, float] | None) -> dict[int, int]:
+        # Strong and fallback candidates compete in one coordinate system.
+        # Only mutual singletons can carry a publication history, including
+        # results which may still arrive after this frame.
+        candidates = []
         owners = Counter()
-        for col, track in enumerate(tracks):
-            if (track.last_seen_ts != self._previous_frame_ts or
-                    math.hypot(dx, dy) > 4 * max(track.bbox.w, track.bbox.h)):
+        for track in self._tracks.values():
+            box = self._matching_box(track, now, shift_px)
+            track.miss_count += 1  # update() resets this on a new observation.
+            track.matching_bbox = None
+            if box is None:
                 continue
-            predicted = track.bbox.translated(round(dx), round(dy))
-            projected[col] = predicted
-            hits = [i for i, face in enumerate(faces) if _iou(face, predicted) >= self._iou]
-            candidates[col] = hits
+            recent = (self._fallback_max_age is not None
+                      and track.last_seen_ts <= now <= track.last_seen_ts + self._fallback_max_age)
+            hits = []
+            for index, face in enumerate(faces):
+                overlap = _iou(face, box)
+                if overlap >= self._iou or (recent and overlap >= 0.10 and _nearby_at_similar_scale(face, box)):
+                    hits.append(index)
+            if not hits:
+                if faces or box == track.bbox:
+                    track.matching_bbox = box
+                continue
             owners.update(hits)
-        for col, hits in candidates.items():
-            if len(hits) == 1 and owners[hits[0]] == 1:
-                face = faces[hits[0]]
-                if _nearby_at_similar_scale(face, projected[col]):
-                    boxes[col] = projected[col]
-        return boxes
+            if len(hits) == 1 and _nearby_at_similar_scale(faces[hits[0]], box):
+                candidates.append((hits[0], track.id))
+        return {index: tid for index, tid in candidates if owners[index] == 1}
 
     def _assign(self, faces: List[FaceBox], now: float, shift_px=None) -> dict[int, int]:
+        if self._profile_d:
+            return self._assign_profile_d(faces, now, shift_px)
         if not faces or not self._tracks:
             return {}
         tracks = list(self._tracks.values())
-        boxes = self._matching_boxes(tracks, faces, now, shift_px)
+        boxes = [track.bbox for track in tracks]
         # A stable row order makes equal-cost assignments independent of detection order.
         ordered = sorted(enumerate(faces), key=lambda item: (
             item[1].x, item[1].y, item[1].w, item[1].h, item[1].landmarks,
@@ -327,7 +363,7 @@ class IoUTracker:
     def reset(self) -> None:
         with self._lock:
             self._tracks.clear()
-            self._previous_frame_ts = None
+            self._last_input = None
             self._next_id = 1
 
     def active_tracks(self) -> int:

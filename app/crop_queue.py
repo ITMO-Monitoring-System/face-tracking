@@ -16,6 +16,14 @@ from .rabbitmq import CropPublishError
 from .tracker import EARLY_ATTEMPTS_PER_SECOND
 
 
+def publication_unknown(error: Exception) -> bool:
+    return isinstance(error, TimeoutError) or (
+        isinstance(error, CropPublishError) and error.outcome not in {
+            "nack", "unroutable", "delivery_failed", "limit_before_send", "serialization_failed",
+        }
+    )
+
+
 class EarlyAttemptBudget:
     """One event-loop-owned sliding window shared by every socket in a run."""
     def __init__(self, limit=EARLY_ATTEMPTS_PER_SECOND, clock=time.monotonic):
@@ -31,7 +39,7 @@ class EarlyAttemptBudget:
                 queue._expire_pending()
                 active = queue.active
                 waiting = list(queue.pending)
-                if active and not active.attempt_started:
+                if active and not active.resolved and not active.attempt_started:
                     waiting.append(active.track_id)
                 if wave is not None and queue.profile_d:
                     if any(queue.tracker.publication_priority(tid)[0] < wave for tid in waiting):
@@ -63,6 +71,7 @@ class CropWork:
     quality: float
     attempt_started: bool = False
     resolved: bool = False
+    expiry_timer: asyncio.TimerHandle | None = None
 
     @property
     def received(self) -> float:
@@ -95,7 +104,7 @@ class CropQueue:
 
     def current(self):
         binding = self.publisher.lecture_binding(self.lecture_id)
-        return binding is not None and binding.run_id == self.run_id
+        return binding is not None and binding.run_id == self.run_id and getattr(binding, "admitted", True)
 
     def _finished(self, status):
         future = asyncio.get_running_loop().create_future()
@@ -133,24 +142,26 @@ class CropQueue:
                quality: float = 0.0, frame_received_at: float | None = None):
         if self.closed or not self.current():
             return self._finished("closed" if self.closed else "run_changed")
-        # Reclaim stale automatic crops before deduplication, manual promotion,
+        # Reclaim stale crops before deduplication, manual promotion,
         # or capacity checks; they must never reject a fresh attempt.
         self._expire_pending()
         key = (track_id, sequence)
         existing = self.history.get(key)
         if existing:
-            existing.manual |= manual
+            if manual and not existing.manual:
+                existing.manual = True
+                if self.profile_d:
+                    self._watch_manual_deadline(existing)
             return existing.done
+        now = time.monotonic()
+        if self.profile_d and frame_received_at is not None and now - frame_received_at >= self.max_age:
+            self.stats["expired"] += 1
+            return self._finished("expired")
         old = self.pending.get(track_id)
         if old is not None and (old.manual or sequence <= old.sequence):
             return self._finished("protected")
-        now = time.monotonic()
-        if self.profile_d and not manual:
-            if frame_received_at is not None and now - frame_received_at >= self.max_age:
-                self.stats["expired"] += 1
-                return self._finished("expired")
-            if old and now - old.received < 0.5 and old.quality > quality:
-                return self._finished("better_pending")
+        if self.profile_d and not manual and old and now - old.received < 0.5 and old.quality > quality:
+            return self._finished("better_pending")
         size = pixels.nbytes
         total = self.bytes_pending - (old.pixels.nbytes if old else 0) + size
         if not self._make_room(track_id, total, old is not None):
@@ -168,18 +179,42 @@ class CropQueue:
         self.bytes_pending += size
         self.history[key] = work
         self._trim()
+        if manual and self.profile_d:
+            self._watch_manual_deadline(work)
         self.ready.set()
         return work.done
 
+    def _watch_manual_deadline(self, work):
+        # A busy encoder or another crop waiting for an ACK must not keep
+        # manual waiters alive past this frame's deadline. Never cancel a send.
+        if work.resolved or work.attempt_started:
+            return
+        now = time.monotonic()
+        if not self._expire_if_due(work, now):
+            delay = work.received + self.max_age - now
+            work.expiry_timer = asyncio.get_running_loop().call_later(
+                max(.001, delay), self._watch_manual_deadline, work,
+            )
+
+    def _expire_if_due(self, work, now):
+        if work.resolved:
+            return True
+        if work.attempt_started or (work.manual and not self.profile_d):
+            return False
+        age = now - work.received
+        if age < self.max_age or (not self.profile_d and work is self.active and age == self.max_age):
+            return False
+        if self.pending.get(work.track_id) is work:
+            del self.pending[work.track_id]
+            self.bytes_pending -= work.pixels.nbytes
+        self.stats["expired"] += 1
+        self._resolve(work, "expired")
+        return True
+
     def _expire_pending(self):
         now = time.monotonic()
-        for track_id, work in list(self.pending.items()):
-            if work.manual or now - work.received < self.max_age:
-                continue
-            del self.pending[track_id]
-            self.bytes_pending -= work.pixels.nbytes
-            self.stats["expired"] += 1
-            self._resolve(work, "expired")
+        for work in list(self.pending.values()):
+            self._expire_if_due(work, now)
 
     def _trim(self):
         # Completed entries retain only a small result future for same-frame deduplication.
@@ -193,6 +228,9 @@ class CropQueue:
         if work.resolved:
             return
         work.resolved = True
+        if work.expiry_timer is not None:
+            work.expiry_timer.cancel()
+            work.expiry_timer = None
         if not work.done.done():
             work.done.set_result(status)
         work.pixels = np.empty((0,), dtype=np.uint8)
@@ -205,6 +243,9 @@ class CropQueue:
             event("crop_discarded", self.lecture_id, run_id=self.run_id,
                   stream_id=work.metadata.get("stream_id"), request_id=work.metadata["request_id"],
                   frame_sequence=work.sequence, track_id=work.track_id, outcome=discard_reason or reason)
+        # A duplicate recognize_now must not give an expired D frame a new age.
+        if self.profile_d and status == "expired":
+            return
         if status not in {"confirmed", "publish_timeout", "publish_unknown"}:
             self.history.pop((work.track_id, work.sequence), None)
 
@@ -273,9 +314,7 @@ class CropQueue:
                 self.active = work
                 self.active_bytes = work.pixels.nbytes
                 try:
-                    if not work.manual and time.monotonic() - work.received > self.max_age:
-                        self.stats["expired"] += 1
-                        self._resolve(work, "expired")
+                    if self._expire_if_due(work, time.monotonic()):
                         continue
                     if not self.current():
                         self._resolve(work, "run_changed")
@@ -284,10 +323,14 @@ class CropQueue:
                     try:
                         jpeg = await asyncio.to_thread(self.encode, work.pixels)
                     except Exception:
+                        if self.profile_d and self._expire_if_due(work, time.monotonic()):
+                            continue
                         self.stats["failed"] += 1
                         self._resolve(work, "publish_failed", discard_reason="encode_failed")
                         continue
                     encoding_ms = (time.monotonic() - encoding_started) * 1000
+                    if work.resolved:  # A manual deadline elapsed during encoding.
+                        continue
                     work.pixels = np.empty((0,), dtype=np.uint8)
                     self.active_bytes = len(jpeg)
                     if self.closed:
@@ -301,20 +344,17 @@ class CropQueue:
                     if not self.current():
                         self._resolve(work, "run_changed")
                         continue
-                    if not work.manual and time.monotonic() - work.received > self.max_age:
-                        self.stats["expired"] += 1
-                        self._resolve(work, "expired")
+                    if self._expire_if_due(work, time.monotonic()):
                         continue
                     attempt_ts = self.clock()
                     if not self.tracker.begin_attempt(work.track_id, work.sequence, attempt_ts):
                         self._resolve(work, "skipped_by_tracker")
                         continue
-                    if self.tracker.is_early(work.track_id, attempt_ts) and not self.budget.take(
+                    early = self.tracker.is_early(work.track_id, attempt_ts)
+                    if early and not self.budget.take(
                             first=self.tracker.is_first_attempt(work.track_id), wave=wave):
                         self._resolve(work, "rate_limited")
                         continue
-                    self.tracker.use_feedback_retry(work.track_id, attempt_ts)
-                    work.attempt_started = True
                     fields = dict(request_id=work.metadata["request_id"], run_id=self.run_id,
                                   stream_id=work.metadata.get("stream_id"), track_id=work.track_id,
                                   frame_sequence=work.sequence,
@@ -324,6 +364,15 @@ class CropQueue:
                     publish_started = time.monotonic()
                     outcome = "confirmed"
                     try:
+                        # Budget inspection and synchronous logging can cross the deadline.
+                        # No yield since take(), so the last reservation is ours.
+                        if self.profile_d and self._expire_if_due(work, publish_started):
+                            if early:
+                                self.budget.attempts.pop()
+                            outcome = "expired"
+                            continue
+                        self.tracker.use_feedback_retry(work.track_id, attempt_ts)
+                        work.attempt_started = True
                         async with asyncio.timeout(self.publish_timeout):
                             await self.publisher.publish_face_jpeg(
                                 self.lecture_id, jpeg, metadata=work.metadata, run_id=self.run_id,
@@ -338,8 +387,12 @@ class CropQueue:
                         raise
                     except Exception as exc:
                         outcome = exc.outcome if isinstance(exc, CropPublishError) else "publish_failed"
-                        if isinstance(exc, CropPublishError) and outcome not in {
-                                "nack", "unroutable", "limit_before_send", "serialization_failed"}:
+                        if self.profile_d and outcome in {"unroutable", "delivery_failed"}:
+                            self.stats["failed"] += 1
+                            self._resolve(work, "publish_failed")
+                            self.stop_accepting()
+                            continue
+                        if publication_unknown(exc):
                             self.stats["publish_unknown"] += 1
                             self._resolve(work, "publish_unknown")
                             continue

@@ -9,7 +9,7 @@ from aiormq.exceptions import ChannelNotFoundEntity
 from fastapi import HTTPException
 
 from .lecture_logging import control
-from .rabbitmq import FacePublisher, LectureBinding
+from .rabbitmq import ConsumerUnavailable, FacePublisher, LectureBinding
 
 
 class RecoveryError(RuntimeError):
@@ -58,8 +58,9 @@ async def inspect_running(
     publisher: FacePublisher, lecture_id: str, run_id: str, *,
     client: httpx.AsyncClient, status_url: str, archive_socket: str | None,
     backend_state: Callable[[str, str], Awaitable[dict | None]],
+    existing: LectureBinding | None = None,
 ) -> tuple[LectureBinding, dict | None]:
-    """Return an unregistered candidate. Only a serialized POST may admit it."""
+    """Inspect a new candidate or recheck the original binding after a lost POST reply."""
     try:
         if not isinstance(run_id, str) or str(uuid.UUID(run_id)) != run_id:
             raise ValueError
@@ -72,6 +73,8 @@ async def inspect_running(
             candidate = await publisher.inspect_running_queue(lecture_id, run_id)
     except ChannelNotFoundEntity as exc:
         raise RecoveryError("queue_missing") from exc
+    except ConsumerUnavailable as exc:
+        raise RecoveryError("consumer_missing") from exc
     except Exception as exc:
         raise RecoveryError("broker_unavailable") from exc
     await _check_recognizer(client, status_url, candidate)
@@ -85,6 +88,12 @@ async def inspect_running(
 
     # Stop may have won while the broker, recognizer or collector was slow.
     await _check_backend(backend_state, lecture_id, run_id)
-    if publisher.lecture_binding(lecture_id) is not None or publisher.is_lecture_ending(lecture_id):
+    if publisher.lecture_binding(lecture_id) is not existing or publisher.is_lecture_ending(lecture_id):
         raise RecoveryError("run_changed")
+    if existing is not None:
+        if existing.run_id != run_id:
+            raise RecoveryError("run_changed")
+        if not existing.admitted:
+            raise RecoveryError("delivery_failed")
+        return existing, archive
     return candidate, archive
